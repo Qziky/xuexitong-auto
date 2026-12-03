@@ -27,6 +27,11 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); delete (window as
 describe('简答题 UEditor 隐藏同步字段', () => {
   it.each([[false, 'preserve'], [true, 'preserve'], [true, 'overwrite']] as const)('通过实际 editorBridge 填写多行正文并按框回读（多框题=%s，策略=%s）', async (multiple, policy) => {
     document.body.innerHTML = '<input name="uid" value="1"><div class="workTitle">示例 未交</div>' + question('101', multiple) + question('102');
+    // The platform IDs and editor declarations survive a CSS rename.
+    if (multiple) {
+      document.querySelectorAll('.questionLi').forEach(node => node.className = 'renamed-card');
+      document.querySelectorAll('.mark_name').forEach(node => node.className = 'renamed-title');
+    }
     (window as any).happyDOM.setURL(url);
     const before = extractPage(document, url)!;
     expect(before.questions.map((q) => q.blanks[0]!.kind)).toEqual(['ueditor', 'ueditor']);
@@ -60,7 +65,7 @@ describe('简答题 UEditor 隐藏同步字段', () => {
       scripting: { executeScript: vi.fn(async (request: any) => [{ result: await request.func(...request.args) }]) },
       runtime: { sendMessage: vi.fn(async (request: any) => ({ ok: true,
         value: await editorBridge(1, 0, request.binding, request.action,
-          request.values ?? request.ids.map((id: string) => ({ id }))),
+          request.values),
       })) },
     });
     const live = (await liveSnapshot())!;
@@ -101,13 +106,13 @@ describe('简答题 UEditor 隐藏同步字段', () => {
         <h3 class="mark_name">合成题</h3><textarea id="answerEditor${index + 101}"></textarea>
       </div>`).join('');
     (window as any).happyDOM.setURL(url);
-    const sendMessage = vi.fn(async ({ ids }: { ids: string[] }) => ({
+    const sendMessage = vi.fn(async ({ values }: { values: {id: string}[] }) => ({
       ok: true,
-      value: Object.fromEntries(ids.map((id) => [id, { text: id, html: `<p>${id}</p><p>第二行</p>` }])),
+      value: Object.fromEntries(values.map(({id}) => [id, { text: id, html: `<p>${id}</p><p>第二行</p>` }])),
     }));
     vi.stubGlobal('chrome', { runtime: { sendMessage } });
     const readback = (await liveSnapshot())!;
-    expect(sendMessage.mock.calls.map(([message]) => message.ids.length)).toEqual([100, 1]);
+    expect(sendMessage.mock.calls.map(([message]) => message.values.length)).toEqual([100, 1]);
     expect(readback.questions[100]!.blanks[0]!.value).toBe('answerEditor201\n第二行');
   });
 
@@ -123,7 +128,7 @@ describe('简答题 UEditor 隐藏同步字段', () => {
     (window as any).happyDOM.setURL(url);
     const before = extractPage(document, url)!;
     expect(before.questions[0]!.blanks[0]!.kind).toBe('textarea');
-    await expect(fillPage({ taskKey: before.taskKey, fingerprint: before.fingerprint }, [{ questionId: '101', blanks: ['结果'], explanation: '', needsReview: false }])).rejects.toThrow('隐藏同步字段');
+    await expect(fillPage({ taskKey: before.taskKey, fingerprint: before.fingerprint }, [{ questionId: '101', blanks: ['结果'], explanation: '', needsReview: false }])).rejects.toThrow('填写目标无法确认');
     const field = document.getElementById('answer101') as HTMLTextAreaElement;
     expect(field.value).toBe('');
     field.hidden = false;

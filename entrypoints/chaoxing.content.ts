@@ -16,6 +16,7 @@ import { catalogMenu, openCatalogAction } from '../src/catalog-navigation';
 import type { FrameCommand, FrameInfo } from '../src/messages';
 import { boundPageImage, readPageImageResource } from '../src/page-image';
 import { describeFrame } from '../src/frame-description';
+import { QUESTION_LAYOUT_SELECTOR } from '../src/question-layout';
 import {
   learningMenu,
   openLearningChapter,
@@ -177,7 +178,7 @@ export default defineContentScript({
     };
     const observer = new MutationObserver((changes) => {
       const relevant =
-        '.TiMu,.questionLi,.workTitle,.ceyan_name,.mark_title,.work_name,.chapter_item,input,textarea,iframe,video,audio,source,style,.ans-job-icon,.ans-attach-ct,#viewerContainer,#docContainer,[data-document-page],[data-reader-scroll]';
+        QUESTION_LAYOUT_SELECTOR + ',.workTitle,.ceyan_name,.mark_title,.work_name,.chapter_item,input,textarea,iframe,video,audio,source,style,.ans-job-icon,.ans-attach-ct,#viewerContainer,#docContainer,[data-document-page],[data-reader-scroll]';
       if (
         changes.some((change) => {
           const target =
@@ -204,6 +205,11 @@ export default defineContentScript({
       attributes: true,
       attributeFilter: [
         'class',
+        'id',
+        'qid',
+        'name',
+        'role',
+        'typename',
         'value',
         'src',
         'checked',

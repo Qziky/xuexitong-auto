@@ -32,22 +32,24 @@ function ordinal(text: string): number | undefined {
     return tens > 0 && ones >= 0 ? tens * 10 + ones : undefined;
   }
 }
+/** Read numbered displayed blanks within the same question boundary. */
 export function displayedBlanks(
   el: Element,
   source: 'own' | 'platform',
+  owns = (node: Element) => el.contains(node),
 ): string[] | undefined {
   const parent =
     source === 'own'
-      ? (el.querySelector('.myAllAnswerBx') ?? el.querySelector('.myAnswerBx'))
-      : el.querySelector(
+      ? ([...el.querySelectorAll('.myAllAnswerBx')].find(owns) ?? [...el.querySelectorAll('.myAnswerBx')].find(owns))
+      : [...el.querySelectorAll(
           '.correctAnswerBx,.rightAnswer,.answer_right,[data-standard-answer]',
-        );
+        )].find(owns);
   if (!parent) return undefined;
   const values = [
     ...parent.querySelectorAll(
       source === 'own' ? '.myAnswer' : '.correctAnswer',
     ),
-  ]
+  ].filter(owns)
     .map((node) => {
       const text = (node.textContent ?? '').trim(),
         match = text.match(/^第([\d一二三四五六七八九十]+)空\s*[:：]\s*/);
@@ -72,15 +74,16 @@ function parseAnswer(
   el: Element,
   question: AnswerQuestion,
   source: 'own' | 'platform',
+  owns: (node: Element) => boolean,
 ): AnswerProposal | undefined {
   const selectors =
     source === 'own'
       ? '.myAnswerBx,.myAnswer,[data-own-answer]'
       : '.correctAnswerBx,[data-standard-answer],.rightAnswer,.correctAnswer,.mark_answer,.answer_right';
   const label = source === 'own' ? /我的答案|本人答案/ : /正确答案|标准答案/;
-  const modern = el.querySelector(
+  const modern = [...el.querySelectorAll(
     source === 'own' ? '.stuAnswerContent' : '.rightAnswerContent',
-  );
+  )].find(owns);
   const explicit =
     modern && label.test(modern.parentElement?.textContent ?? '')
       ? modern
@@ -88,7 +91,7 @@ function parseAnswer(
   const region =
     explicit ??
     [...el.querySelectorAll(selectors)].find((node) =>
-      label.test(node.textContent ?? ''),
+      owns(node) && label.test(node.textContent ?? ''),
     );
   if (!region) return undefined;
   const content =
@@ -114,7 +117,7 @@ function parseAnswer(
     source,
   };
   if (question.type === 'text') {
-    const grouped = displayedBlanks(el, source);
+    const grouped = displayedBlanks(el, source, owns);
     if (grouped)
       return grouped.length === question.blanks.length
         ? { ...base, blanks: grouped }
@@ -124,7 +127,7 @@ function parseAnswer(
       : undefined;
   }
   if (question.type === 'blank') {
-    const grouped = displayedBlanks(el, source);
+    const grouped = displayedBlanks(el, source, owns);
     const blanks =
       grouped ??
       value
@@ -159,9 +162,11 @@ function parseAnswer(
     ? { ...base, optionIds: options.map((o) => o!.id) }
     : undefined;
 }
-export function readPublishedAnswer(el: Element, question: AnswerQuestion) {
-  return parseAnswer(el, question, 'platform');
+/** Read an explicitly published answer owned by this question. */
+export function readPublishedAnswer(el: Element, question: AnswerQuestion, owns = (node: Element) => el.contains(node)) {
+  return parseAnswer(el, question, 'platform', owns);
 }
-export function readOwnAnswer(el: Element, question: AnswerQuestion) {
-  return parseAnswer(el, question, 'own');
+/** Read the student's displayed answer owned by this question. */
+export function readOwnAnswer(el: Element, question: AnswerQuestion, owns = (node: Element) => el.contains(node)) {
+  return parseAnswer(el, question, 'own', owns);
 }

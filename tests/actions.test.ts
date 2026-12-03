@@ -49,6 +49,43 @@ function setup() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe('实际填写适配器', () => {
+  it('类名变化时根据题号和局部控件填写；矛盾题号不会获得写入目标', async () => {
+    setup();
+    document.body.innerHTML = `<header class="workTitle">未交</header><nav><a id="question101">1</a></nav>
+      <div class="questionLi"><div class="TiMu"><article id="question101"><header><h3>第一问</h3></header>
+        <div><input name="answertype101" type="hidden" value="2"><textarea id="answer101"></textarea></div>
+      </article><fieldset><legend>第二问</legend><div><input type="hidden" name="answertype102" value="2">
+        <textarea id="answer102"></textarea></div></fieldset>
+      <article id="question103"><h3>冲突的题号</h3><input type="hidden" name="answertype999" value="2">
+        <textarea id="answer103"></textarea></article></div></div>`;
+    const page = extractPage(document, url)!;
+    expect(page.questions.map(q => [q.id, q.stem])).toEqual([['101', '第一问'], ['102', '第二问'], ['', '冲突的题号']]);
+    const binding = { taskKey: page.taskKey, fingerprint: page.fingerprint };
+    const answer = { questionId: '102', blanks: ['合成结果'], explanation: '', needsReview: false };
+    const result = await fillPage(binding, [answer]);
+    expect(result.questions.map(q => q.existing)).toEqual([[''], ['合成结果'], ['']]);
+    await expect(fillPage(binding, [{ ...answer, questionId: '' }], true)).rejects.toThrow();
+    expect((document.querySelector('#answer103') as HTMLTextAreaElement).value).toBe('');
+  });
+  it('整页旧容器内的新版题按各自 ID 填写和回读，不把其他题的选项混入', async () => {
+    const { clicks } = setup();
+    const form = document.querySelector('form')!;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'fanyaMarking TiMu';
+    wrapper.id = 'fanyaMarking';
+    form.replaceWith(wrapper);
+    wrapper.append(form);
+    const page = extractPage(document, url)!;
+    expect(page.questions).toHaveLength(4);
+    const after = await fillPage({ taskKey: page.taskKey, fingerprint: page.fingerprint }, [
+      { questionId: '900011', optionIds: ['q900011:o1'], explanation: '', needsReview: false },
+      { questionId: '900012', optionIds: ['q900012:o2'], explanation: '', needsReview: false },
+    ]);
+    expect(after.questions[0]!.existing).toEqual(['q900011:o1']);
+    expect(after.questions[1]!.existing).toEqual(['q900012:o2']);
+    expect(clicks['900011:A']).toBe(1);
+    expect(after.questions).toHaveLength(4);
+  });
   it('原生多选执行差集反选，唯一 ARIA 组选中新值并使用真实状态回读', async () => {
     setup();
     document.body.innerHTML = `

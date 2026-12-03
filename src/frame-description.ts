@@ -3,9 +3,8 @@ import {
   readPageStatus,
   textOf,
   taskKeyFromUrl,
-  questionRoots,
-  questionId,
 } from './page-parser';
+import { questionAdapter, questionLayout } from './question-layout';
 import { classifyTaskPage } from './task-context';
 import { detectVerification } from './platform-access';
 import { hashText } from './security';
@@ -22,20 +21,20 @@ export function describeFrame(
 ): FrameInfo {
   const verificationRequired = Boolean(detectVerification(url, doc));
   const loginRequired = Boolean(doc.querySelector('input[type="password"]'));
-  const questions = questionRoots(doc);
+  const questions = questionLayout(doc).roots;
   const hasQuestions =
     !verificationRequired && !loginRequired && questions.length > 0;
-  const status = hasQuestions ? readPageStatus(doc, url) : undefined;
+  const status = hasQuestions ? readPageStatus(doc, url, questions) : undefined;
   const revision = hasQuestions
     ? hashText(
         JSON.stringify([
           taskKeyFromUrl(url, doc),
           status,
           [...questions].map((q) => [
-            questionId(q),
-            q.textContent,
+            q.id,
+            q.element.textContent,
             [
-              ...q.querySelectorAll<HTMLInputElement>('input,textarea,select'),
+              ...q.element.querySelectorAll<HTMLInputElement>('input,textarea,select'),
             ].map((n) => [n.id, n.value, n.checked]),
           ]),
         ]),
@@ -90,7 +89,7 @@ export function describeFrame(
       ),
     hasObfuscatedText:
       hasQuestions &&
-      !!doc.querySelector('.TiMu .font-cxsecret,.questionLi .font-cxsecret'),
+      questions.some((q) => q.element.matches('.font-cxsecret') || q.element.querySelector('.font-cxsecret')),
     video:
       !verificationRequired && !loginRequired
         ? describeVideo(doc, url)
@@ -99,11 +98,7 @@ export function describeFrame(
     top,
     accountId: extractAccount(doc, cookie),
     taskKey: taskKeyFromUrl(url, doc),
-    adapter: hasQuestions
-      ? questions.some((root) => root.matches('.questionLi'))
-        ? 'modern'
-        : 'legacy'
-      : undefined,
+    adapter: hasQuestions ? questionAdapter(doc, questions, url) : undefined,
     loginRequired,
     verificationRequired,
     taskKind: classifyTaskPage(url, doc.referrer, doc.title),

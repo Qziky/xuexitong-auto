@@ -3,12 +3,10 @@ import { isTextEntryType } from './domain';
 import type { Binding, EditorContent } from './messages';
 import {
   answerInputId,
-  answerInputs,
   answerInputWritable,
   extractPage,
-  questionId,
-  questionRoots,
 } from './page-parser';
+import { questionLayout, type EditorTarget } from './question-layout';
 import { rpc } from './messages';
 import { existingAnswersDigest } from './preparation';
 import {
@@ -33,12 +31,13 @@ export function visible(el: Element | null | undefined): el is HTMLElement {
 export async function liveSnapshot(): Promise<PageSnapshot | undefined> {
   const page = extractPage(document, location.href, document.cookie);
   if (!page) return undefined;
-  const ids = page.questions.flatMap((q) =>
-    q.blanks.filter((b) => b.kind === 'ueditor').map((b) => b.id),
+  // An unbound question stays in review without preventing reads on its neighbours.
+  const editors = page.questions.filter((q) => !q.blockers?.binding).flatMap((q) =>
+    q.blanks.filter((b) => b.kind === 'ueditor').map((b) => ({ id: b.id, questionId: q.id })),
   );
-  if (ids.length) {
+  if (editors.length) {
     const values: Record<string, EditorContent> = {};
-    for (let start = 0; start < ids.length; start += 100)
+    for (let start = 0; start < editors.length; start += 100)
       Object.assign(
         values,
         await rpc<Record<string, EditorContent>>({
@@ -46,10 +45,11 @@ export async function liveSnapshot(): Promise<PageSnapshot | undefined> {
           kind: 'editor',
           action: 'read',
           binding: { taskKey: page.taskKey, fingerprint: page.fingerprint },
-          ids: ids.slice(start, start + 100),
+          values: editors.slice(start, start + 100),
         }),
       );
     page.questions.forEach((q) => {
+      if (q.blockers?.binding) return;
       q.blanks.forEach((b) => {
         if (b.kind !== 'ueditor') return;
         const content = values[b.id];
@@ -95,13 +95,6 @@ export function assertBinding(
   )
     throw new Error('已有答案已变化，请重新核对');
 }
-/** Resolve a question only while its platform identity remains unique. */
-function rootFor(id: string): Element | undefined {
-  const roots = questionRoots(document).filter(
-    (root) => questionId(root) === id,
-  );
-  if (roots.length === 1) return roots[0];
-}
 export async function authorizeWrite(
   binding: Binding | undefined,
   action: 'fill' | 'draft' | 'submit' | 'confirm',
@@ -142,7 +135,7 @@ export async function fillPage(
       (unrestricted && !completeAnswer(q, proposal, true, true))
     )
       throw new Error('填写目标无法确认');
-    const root = rootFor(q.id);
+    const root = questionLayout(document).byId.get(q.id);
     if (!root) throw new Error('题目节点已变化');
     if (isTextEntryType(q.type)) {
       if (
@@ -153,15 +146,15 @@ export async function fillPage(
         )
       )
         throw new Error('文本答案数量或内容无效');
-      const editorValues: { id: string; value: string }[] = [];
-      const inputs = answerInputs(root);
+      const editorValues: EditorTarget[] = [];
+      const inputs = root.answers().map(({ node }) => node);
       for (let i = 0; i < q.blanks.length; i++) {
         const b = q.blanks[i]!;
         const value = proposal.blanks[i]!;
         if (!value.trim() && proposal.needsReview) continue;
         if (b.value === value) continue;
         if (b.kind === 'ueditor') {
-          editorValues.push({ id: b.id, value });
+          editorValues.push({ id: b.id, questionId: q.id, value });
           continue;
         }
         const matches = inputs.filter(
@@ -196,7 +189,7 @@ export async function fillPage(
             input instanceof HTMLInputElement ||
             input instanceof HTMLTextAreaElement
           ) ||
-          !root.contains(input) ||
+          !root.owns(input) ||
           input.disabled ||
           input.readOnly ||
           !answerInputWritable(input, false) ||
@@ -230,7 +223,7 @@ export async function fillPage(
         (q.type !== 'multiple' && ids.length !== 1)
       )
         throw new Error('选项答案无效');
-      const choices = editableChoiceElements(root);
+      const choices = editableChoiceElements(root.element, root.owns);
       if (
         choices.length !== q.options.length ||
         choices.some(

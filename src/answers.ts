@@ -22,9 +22,9 @@ export function canWriteQuestion(
   q: QuestionRecord,
   unrestricted = false,
 ): boolean {
-  if (q.type === 'unsupported') return false;
+  if (q.type === 'unsupported' || q.blockers?.binding) return false;
   if (!unrestricted) return !q.issues.length;
-  if (!/^\d+$/.test(q.id) || q.blockers?.binding) return false;
+  if (!/^\d+$/.test(q.id)) return false;
   const keys = isTextEntryType(q.type)
     ? q.blanks.map((b) => b.id)
     : q.options.map((o) => o.key);
