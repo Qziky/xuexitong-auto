@@ -11,7 +11,7 @@ import {
 } from './operations';
 import { cancelScanAndWait } from './scan-control';
 import { cancelWorkflowAndWait, manualRunning } from './workflows';
-import { ownedTabs, queueOpenedTabs, retireQueueTab } from './owned-tabs';
+import { canRetireTaskTab, ownedTabs, queueOpenedTabs, retireQueueTab } from './owned-tabs';
 import {
   releaseLearningForeground,
   retainLearningForeground,
@@ -976,11 +976,10 @@ async function process(
       if (state.queue.learningId === queue.id && state.queue.phase === 'done')
         for (const child of state.queue.items)
           if (
-            child.ownedTab &&
-            child.tabId !== undefined &&
+            canRetireTaskTab(child) &&
             child.tabId !== queue.tabId
           )
-            await retireQueueTab(child.tabId);
+            await retireQueueTab(child.tabId!);
       queue.index++;
       continue;
     }

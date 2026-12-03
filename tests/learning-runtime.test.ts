@@ -1170,6 +1170,35 @@ it('links chapter quiz work to its foreground learning queue and preserves the c
   expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(20);
   expect(phaseAtRemoval).toEqual(['done']);
 });
+it('retains chapter quiz child tabs when submission or draft persistence is unconfirmed', async () => {
+  await start();
+  const quiz: LearningItem = {
+    ...item('chapter-quiz', 'quiz'),
+    phase: 'review',
+    task: {
+      id: 'quiz-task',
+      accountId: 'a',
+      courseId: 'c',
+      platformId: '900',
+      type: 'quiz' as const,
+      status: 'review' as const,
+      title: 'Chapter quiz',
+      url: base,
+      source: { url: base, at: 1, label: 'test' },
+    },
+  };
+  chapterItems = [quiz];
+  s.learning.items = [quiz];
+  const { queueOpenedTabs } = await import('../src/background/owned-tabs');
+  queueOpenedTabs.add(20);
+  s.queue.learningId = s.learning.id;
+  s.queue.items = [{ taskId: 'quiz-task', stage: 'review', tabId: 20, ownedTab: true }];
+  s.queue.phase = 'done';
+  api.continueLearning();
+  await vi.waitFor(() => expect(s.learning.phase).toBe('done'));
+  expect(s.learning.items[0]!.phase).toBe('review');
+  expect(chrome.tabs.remove).not.toHaveBeenCalled();
+});
 it('an expired lease cannot send events into a resumed verification phase', async () => {
   await start();
   const old = binding();

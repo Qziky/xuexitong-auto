@@ -35,7 +35,7 @@ import {
   generateCandidateAnswers,
 } from './preparer';
 import { existingAnswersDigest } from '../preparation';
-import { ownedTabs, queueOpenedTabs, retireQueueTab } from './owned-tabs';
+import { canRetireTaskTab, ownedTabs, queueOpenedTabs, retireQueueTab } from './owned-tabs';
 import {
   taskIdentifiers,
   classifyTaskPage,
@@ -487,7 +487,7 @@ async function openTask(
   return tab.id;
 }
 
-/** Close earlier terminal task tabs once the next task has a tab of its own. */
+/** Close earlier verified task tabs once the next task has a tab of its own. */
 async function retirePreviousTaskTabs(
   tabId: number,
   signal: AbortSignal,
@@ -500,14 +500,13 @@ async function retirePreviousTaskTabs(
   retained.add(state.learning.tabId);
   for (const item of queue.items.slice(0, queue.index)) {
     if (signal.aborted || queue.phase !== 'running') return;
+    // Retain unresolved review/failed tabs so unsaved edits are never discarded.
     if (
-      item.ownedTab &&
-      item.tabId !== undefined &&
-      TERMINAL.has(item.stage) &&
-      !retained.has(item.tabId) &&
-      queueOpenedTabs.has(item.tabId)
+      canRetireTaskTab(item) &&
+      !retained.has(item.tabId!) &&
+      queueOpenedTabs.has(item.tabId!)
     )
-      await retireQueueTab(item.tabId);
+      await retireQueueTab(item.tabId!);
   }
 }
 

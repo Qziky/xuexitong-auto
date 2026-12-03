@@ -470,6 +470,57 @@ describe('完整队列流程（模拟平台）', () => {
     expect(vi.mocked(chrome.tabs.remove).mock.calls).toEqual(reuseUserTab ? [] : [[1]]);
     expect(replacementAtRemoval).toEqual(reuseUserTab ? [] : [['submitted', 2]]);
   });
+  it.each(['review', 'failed', 'draft-saved'] as const)(
+    '保留未确认保存或失败任务页，仅在已提交/已保存草稿后回收旧标签页（%s）',
+    async (outcome) => {
+      if (outcome === 'review') {
+        mock.store.state.preferences.unrestrictedMode = true;
+        for (const id of ['1', '2']) {
+          const p = page(id);
+          p.questions[0]!.id = id;
+          p.questions[0]!.options.forEach((o, i) => {
+            o.id = `q${id}:o${i + 1}`;
+          });
+          mock.pages.set(id, p);
+        }
+      }
+      if (outcome === 'draft-saved') {
+        const originalOffscreen = mock.offscreen.getMockImplementation()!;
+        mock.offscreen.mockImplementation(async (job, signal) =>
+          job.op === 'draft-snapshot'
+            ? structuredClone(
+                mock.pages.get(new URL(job.url).searchParams.get('workId')!),
+              )
+            : originalOffscreen(job, signal),
+        );
+      }
+      const originalFrame = mock.frameCall.getMockImplementation()!;
+      mock.frameCall.mockImplementation(async (ref: any, cmd: any) => {
+        if (String(ref.tabId) === '1' && cmd.op === 'fill') {
+          if (outcome === 'review')
+            return structuredClone(mock.pages.get('1')!);
+          if (outcome === 'failed')
+            throw new Error('填写中途中断');
+        }
+        return originalFrame(ref, cmd);
+      });
+
+      await startQueue(
+        ['1', '2'],
+        'overwrite',
+        outcome === 'draft-saved' ? 'draft' : 'submit',
+      );
+      await settled();
+
+      expect(mock.store.state.queue.items[0].stage).toBe(outcome);
+      expect(mock.store.state.queue.items[1].stage).toBe(
+        outcome === 'draft-saved' ? 'draft-saved' : 'submitted',
+      );
+      expect(vi.mocked(chrome.tabs.remove).mock.calls).toEqual(
+        outcome === 'draft-saved' ? [[1]] : [],
+      );
+    },
+  );
   it('接管当前已打开任务，复用匹配候选，不另开标签页或再次求解', async () => {
     (chrome.tabs.query as any).mockResolvedValue([
       { id: 1, url: task('1').url },
