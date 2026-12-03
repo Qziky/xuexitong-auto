@@ -214,6 +214,28 @@ export function Settings({
         onError={onError}
         onRefresh={onRefresh}
       />
+      <section className="settings-card">
+        <label className="toggle-row">
+          <span>
+            <strong>无限制模式</strong>
+            <small>开始后自动识别、覆盖已有答案并提交</small>
+          </span>
+          <input
+            type="checkbox"
+            checked={state.preferences.unrestrictedMode}
+            onChange={async (event) => {
+              try {
+                await command('preferences', {
+                  value: { unrestrictedMode: event.target.checked },
+                });
+                await onRefresh();
+              } catch (error) {
+                onError((error as Error).message);
+              }
+            }}
+          />
+        </label>
+      </section>
       <RecognitionSettings
         state={state}
         onError={onError}

@@ -29,7 +29,11 @@ export function migrateState(saved: unknown): AppState {
     currentPage: undefined,
     recognitionRevision: old.recognitionRevision ?? 0,
     answerRevision: old.answerRevision ?? 0,
-    preferences: { ...initial.preferences, ...old.preferences },
+    preferences: {
+      ...initial.preferences,
+      ...old.preferences,
+      unrestrictedMode: old.preferences?.unrestrictedMode === true,
+    },
     learning: old.learning
       ? {
           ...initial.learning,

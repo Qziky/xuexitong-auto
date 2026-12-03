@@ -21,6 +21,23 @@ const task: TaskRecord = {
   status: 'pending',
   source: { at: 1, url: '', label: 'test' },
 };
+it('当前页只在无限制模式打开时将覆盖提交作为主按钮', () => {
+  const state = initialState();
+  const props = {
+    state, task: { ...task, questionCount: 2 },
+    onAction: vi.fn(), onDetails: vi.fn(), onExport: vi.fn(),
+    onSettings: vi.fn(), onComplete: vi.fn(),
+  };
+  state.preferences.unrestrictedMode = true;
+  const active = renderToStaticMarkup(createElement(Workspace, props));
+  expect(active).toContain('覆盖并提交本任务');
+  expect(active).not.toContain('一键完成并保存草稿');
+  state.preferences.unrestrictedMode = false;
+  const ordinary = renderToStaticMarkup(createElement(Workspace, props));
+  expect(ordinary).toContain('>识别文字</button>');
+  expect(ordinary).toContain('一键完成并保存草稿');
+  expect(ordinary).not.toContain('覆盖并提交本任务');
+});
 it('keeps a verification-only draft recovery entry after preparation cache is cleared', () => {
   const state = initialState();
   state.workflows.t = {

@@ -5,9 +5,10 @@ import type {
   TaskPreparation,
   TaskRecord,
   AnalysisIntent,
+  RunStrategy,
 } from '../domain';
 import { TEXT_PROCESSING_VERSION } from '../domain';
-import { completeAnswer, existingProposal, needsSolve } from '../answers';
+import { canSolveQuestion, completeAnswer, existingProposal, needsSolve } from '../answers';
 import { existingAnswersDigest, preparationMatches } from '../preparation';
 import { reusableQuestionIds } from '../preparation-cache';
 import { mergeTaskRecords } from '../scan-cache';
@@ -40,6 +41,7 @@ import {
 import { answerImages } from '../image-content';
 import { answerSettingsDefaults } from '../answer-settings';
 import { solveAnswerBatches } from '../answer-batches';
+import { runStrategy } from '../queue';
 export type PreparationMode = 'full' | 'decode' | 'solve';
 type PreparationProgress = (
   note: string,
@@ -109,6 +111,7 @@ export interface CandidateAnswers {
   proposals: AnswerProposal[];
   modelProblem?: string;
 }
+/** Send the effective recognition settings to the offscreen restorer. */
 export async function decodePage(
   raw: PageSnapshot,
   signal: AbortSignal,
@@ -116,14 +119,15 @@ export async function decodePage(
   runId?: string,
   forceQuestionIds?: string[],
   sourceFrame?: Pick<FrameRef, 'tabId' | 'frameId' | 'documentId'>,
+  strategy?: RunStrategy,
 ): Promise<PageSnapshot> {
   await progress('正在还原题目文字', { stage: 'restoring' });
   const page = await offscreen<PageSnapshot>(
     {
       op: 'restore',
       page: raw,
-      recognition: structuredClone(state.recognition),
-      visionProvider: effectiveVisionProvider(),
+      recognition: structuredClone(strategy?.recognition ?? state.recognition),
+      visionProvider: effectiveVisionProvider(strategy?.recognition.visionService),
       forceQuestionIds,
       sourceFrame: sourceFrame
         ? {
@@ -152,9 +156,7 @@ export async function decodePage(
       q.issues.length ? 'warn' : 'info',
     );
   }
-  const good = page.questions.filter(
-    (q) => !q.issues.length && q.type !== 'unsupported',
-  ).length;
+  const good = page.questions.filter((q) => canSolveQuestion(q, strategy?.unrestricted)).length;
   await progress(
     `文字复核完成：${good}/${page.questions.length} 题可作答，${page.questions.length - good} 题需检查`,
     {
@@ -167,6 +169,7 @@ export async function decodePage(
   );
   return page;
 }
+/** Restore and solve the page with the settings captured for this run. */
 export async function generateCandidateAnswers(
   raw: PageSnapshot,
   policy: DraftPolicy,
@@ -174,6 +177,7 @@ export async function generateCandidateAnswers(
   progress: PreparationProgress,
   runId?: string,
   sourceFrame?: Pick<FrameRef, 'tabId' | 'frameId' | 'documentId'>,
+  strategy?: RunStrategy,
 ): Promise<CandidateAnswers> {
   const page = await decodePage(
     raw,
@@ -182,8 +186,20 @@ export async function generateCandidateAnswers(
     runId,
     undefined,
     sourceFrame,
+    strategy,
   );
-  return solveDecodedPage(page, policy, signal, progress, runId);
+  page.unrestricted = strategy?.unrestricted;
+  const candidate = await solveDecodedPage(page, strategy?.policy ?? policy, signal, progress, runId, 'execution', undefined, strategy);
+  if (!strategy?.unrestricted || !sourceFrame || !/原图材料(?:已失效|缺失)/.test(candidate.modelProblem ?? ''))
+    return candidate;
+  const current = await frameCall<PageSnapshot | undefined>(sourceFrame, { op: 'extract', unrestricted: true });
+  if (!current || current.accountId !== raw.accountId || current.taskKey !== raw.taskKey ||
+    current.fingerprint !== raw.fingerprint || current.status !== raw.status ||
+    existingAnswersDigest(current) !== existingAnswersDigest(raw))
+    throw new Error('原图重新提取前页面或已有答案已变化');
+  const restored = await decodePage(current, signal, progress, runId, undefined, sourceFrame, strategy);
+  restored.unrestricted = true;
+  return solveDecodedPage(restored, strategy.policy, signal, progress, runId, 'execution', undefined, strategy);
 }
 /** Generate candidates concurrently while preserving page order and write boundaries. */
 export async function solveDecodedPage(
@@ -194,21 +210,19 @@ export async function solveDecodedPage(
   runId?: string,
   intent: AnalysisIntent = 'execution',
   onBatch?: (proposals: AnswerProposal[]) => void,
+  strategy?: RunStrategy,
 ): Promise<CandidateAnswers> {
   const solvePolicy = intent === 'reference' ? 'overwrite' : policy;
+  const unrestricted = page.unrestricted === true;
   const proposals = page.questions
     .filter(
       (q) =>
-        !needsSolve(q, solvePolicy) &&
-        !q.issues.length &&
-        q.type !== 'unsupported',
+        !needsSolve(q, solvePolicy, unrestricted) && canSolveQuestion(q, unrestricted),
     )
     .map(existingProposal);
   const needed = page.questions.filter(
     (q) =>
-      needsSolve(q, solvePolicy) &&
-      !q.issues.length &&
-      q.type !== 'unsupported',
+      needsSolve(q, solvePolicy, unrestricted),
   );
   let modelProblem: string | undefined;
   const settings = answerSettingsDefaults(state.answerSettings);
@@ -227,7 +241,7 @@ export async function solveDecodedPage(
   );
   if (
     needed.some((question) => !answerImages(question).length) &&
-    !provider.apiKey
+    !provider.apiKey && !unrestricted
   )
     throw new Error('请在设置中配置答题模型服务');
   const result = await solveAnswerBatches(
@@ -242,7 +256,7 @@ export async function solveDecodedPage(
           answerConcurrency: settings.concurrency,
           priority: runId && state.operations[runId]?.kind === 'queue' ? 1 : 0,
           provider: { ...provider },
-          imageProvider: effectiveVisionProvider(),
+          imageProvider: effectiveVisionProvider(strategy?.recognition.visionService),
           questions: batch,
           policy: solvePolicy,
         },
@@ -279,10 +293,11 @@ export async function solveDecodedPage(
         requestStartedAt: undefined,
       });
     },
+    unrestricted,
   );
   if (result.error) {
     rethrowPlatformBlock(result.error);
-    if (signal.aborted || /鉴权|API Key/.test(String(result.error)))
+    if (signal.aborted || (!unrestricted && /鉴权|API Key/.test(String(result.error))))
       throw result.error;
     modelProblem =
       result.error instanceof Error ? result.error.message : '模型求解失败';
@@ -519,7 +534,14 @@ export async function prepareQuestion(
     (question) => question.id === questionId,
   );
   if (!sourceQuestion) throw new Error('找不到要处理的题目');
-  if (record.policy !== state.draftPolicy)
+  const strategy = record.snapshot.unrestricted
+    ? runStrategy(state.recognition, true, record.policy, 'submit')
+    : undefined;
+  /** The active snapshot must remain valid for its original recognition mode. */
+  const policyMatches = () => strategy
+    ? state.preferences.unrestrictedMode && record.policy === strategy.policy
+    : record.policy === state.draftPolicy;
+  if (!policyMatches())
     throw new Error('答题策略已变化，请重新解密');
   if (record.providerRevision !== state.providerRevision)
     throw new Error('模型设置已变化，请重新解密');
@@ -536,7 +558,8 @@ export async function prepareQuestion(
     ref.accountId !== record.accountId
   )
     throw new Error('未找到原答题页面或登录已变化');
-  const raw = await frameCall<PageSnapshot | undefined>(ref, { op: 'extract' });
+  const extract = { op: 'extract' as const, ...(strategy && { unrestricted: true }) };
+  const raw = await frameCall<PageSnapshot | undefined>(ref, extract);
   if (
     !raw ||
     (record.intent !== 'reference' && raw.status !== 'pending') ||
@@ -576,12 +599,11 @@ export async function prepareQuestion(
       runId,
       [questionId],
       ref,
+      strategy,
     );
     assertPlatformReady();
     if (signal.aborted) throw new Error('操作已取消');
-    const current = await frameCall<PageSnapshot | undefined>(ref, {
-      op: 'extract',
-    });
+    const current = await frameCall<PageSnapshot | undefined>(ref, extract);
     if (
       state.preparations[taskId] !== record ||
       (record.resultRevision ?? 0) !== revision ||
@@ -592,7 +614,7 @@ export async function prepareQuestion(
       current.accountId !== record.accountId ||
       current.taskKey !== record.taskKey ||
       current.fingerprint !== record.fingerprint ||
-      state.draftPolicy !== record.policy ||
+      !policyMatches() ||
       existingAnswersDigest(current) !== record.existingDigest
     )
       throw new Error('页面、题目或配置已变化，本题解密结果未应用');
@@ -617,7 +639,7 @@ export async function prepareQuestion(
     const currentQuestion = record.snapshot.questions.find(
       (question) => question.id === questionId,
     )!;
-    if (currentQuestion.issues.length || currentQuestion.type === 'unsupported')
+    if (!canSolveQuestion(currentQuestion, strategy?.unrestricted))
       throw new Error('本题文字仍需确认或题型不支持，不能生成候选');
     await progress('正在为本题生成新候选，不会填写网页', {
       stage: 'solving',
@@ -629,7 +651,7 @@ export async function prepareQuestion(
         op: 'solve',
         answerConcurrency: answerSettingsDefaults(state.answerSettings).concurrency,
         provider: { ...provider },
-        imageProvider: effectiveVisionProvider(),
+        imageProvider: effectiveVisionProvider(strategy?.recognition.visionService),
         questions: [structuredClone(currentQuestion)],
         policy: 'overwrite',
       },
@@ -638,9 +660,7 @@ export async function prepareQuestion(
     );
     assertPlatformReady();
     if (signal.aborted) throw new Error('操作已取消');
-    const current = await frameCall<PageSnapshot | undefined>(ref, {
-      op: 'extract',
-    });
+    const current = await frameCall<PageSnapshot | undefined>(ref, extract);
     if (
       state.preparations[taskId] !== record ||
       (record.resultRevision ?? 0) !== revision ||
@@ -651,7 +671,7 @@ export async function prepareQuestion(
       current.accountId !== record.accountId ||
       current.taskKey !== record.taskKey ||
       current.fingerprint !== record.fingerprint ||
-      state.draftPolicy !== record.policy ||
+      !policyMatches() ||
       existingAnswersDigest(current) !== record.existingDigest
     )
       throw new Error('页面、答案、策略或配置已变化，本题候选未应用');
@@ -792,7 +812,7 @@ async function prepare(
     }
     const previous = state.preparations[task.id];
     const sameContent =
-      previous?.snapshot &&
+      previous?.snapshot && !previous.snapshot.unrestricted &&
       previous.fingerprint === raw.fingerprint &&
       previous.accountId === raw.accountId &&
       previous.taskKey === raw.taskKey &&
@@ -802,7 +822,7 @@ async function prepare(
       : new Set<string>();
     const reusableDecoded =
       previous?.decoded &&
-      previous.snapshot &&
+      previous.snapshot && !previous.snapshot.unrestricted &&
       previous.workflowVersion === TEXT_PROCESSING_VERSION &&
       previous.accountId === raw.accountId &&
       previous.taskKey === raw.taskKey &&

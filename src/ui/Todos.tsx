@@ -305,7 +305,7 @@ export function Todos({
                       {eligible.some((x) => x.id === t.id) && (
                         <details className="task-menu">
                           <summary>一键处理</summary>
-                          <button
+                          {!state.preferences.unrestrictedMode && <button
                             disabled={busy}
                             onClick={() =>
                               onAction('complete-tasks', {
@@ -316,7 +316,7 @@ export function Todos({
                             }
                           >
                             完成并保存草稿
-                          </button>
+                          </button>}
                           <button
                             disabled={busy}
                             onClick={() =>
@@ -327,7 +327,7 @@ export function Todos({
                               })
                             }
                           >
-                            完成并提交
+                            {state.preferences.unrestrictedMode ? '覆盖并提交' : '完成并提交'}
                           </button>
                         </details>
                       )}
@@ -365,7 +365,7 @@ export function Todos({
         <section className="batch-bar">
           <strong>已选 {selection.length} 份作业</strong>
           <div className="final-actions">
-            <button
+            {!state.preferences.unrestrictedMode && <button
               disabled={busy}
               onClick={() =>
                 onAction('complete-tasks', {
@@ -376,7 +376,7 @@ export function Todos({
               }
             >
               完成并保存草稿
-            </button>
+            </button>}
             <button
               className="primary"
               disabled={busy}
@@ -388,7 +388,7 @@ export function Todos({
                 })
               }
             >
-              完成并提交
+              {state.preferences.unrestrictedMode ? '覆盖并提交' : '完成并提交'}
             </button>
           </div>
         </section>
@@ -445,7 +445,9 @@ export function Todos({
           </fieldset>
           {types.includes('quiz') && (
             <>
-              <label>
+              {state.preferences.unrestrictedMode ? (
+                <small>章节题和嵌入题会自动识别、覆盖已有答案并提交。</small>
+              ) : <label>
                 章节题完成目标
                 <select
                   value={goal}
@@ -454,8 +456,8 @@ export function Todos({
                   <option value="submit">完成并提交</option>
                   <option value="draft">完成并保存草稿</option>
                 </select>
-              </label>
-              {goal === 'submit' && (
+              </label>}
+              {!state.preferences.unrestrictedMode && goal === 'submit' && (
                 <small className="subtle">
                   会自动提交结构完整的最高可信候选，包括模型标记低置信的答案；题目文字未确认或没有有效候选时会停止该题。
                 </small>
@@ -474,7 +476,7 @@ export function Todos({
                     : 'quiz'
                   : 'video',
                 selectedTypes: types,
-                goal,
+                goal: state.preferences.unrestrictedMode ? 'submit' : goal,
                 policy: state.draftPolicy,
               });
               setLearning(false);

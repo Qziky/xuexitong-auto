@@ -64,6 +64,9 @@ function AppShell() {
     Object.values(state.workspaces).find((w) => w.task.id === selectedId)
       ?.task ?? state.tasks.find((t) => t.id === selectedId);
   const record = selectedId ? state.preparations[selectedId] : undefined;
+  const workspace = state.currentPage?.workspaceId
+    ? state.workspaces[state.currentPage.workspaceId] : undefined;
+  const runningStrategy = state.queue.phase === 'running' ? state.queue.strategy : undefined;
   const onAction = useCallback(
     (kind: string, extra: Record<string, unknown> = {}) => {
       setError('');
@@ -288,10 +291,18 @@ function AppShell() {
             onSettings={() => navigate({ kind: 'settings' })}
             onComplete={(goal) => {
               if (task) {
+                if (state.preferences.unrestrictedMode && workspace?.task.id !== task.id) {
+                  setError('请先打开当前任务的答题页面');
+                  return;
+                }
                 onAction('complete-tasks', {
                   ids: [task.id],
                   policy: state.draftPolicy,
                   goal,
+                  ...(workspace?.task.id === task.id && {
+                    workspaceId: workspace.id,
+                    bindingRevision: workspace.bindingRevision,
+                  }),
                 });
                 navigate({ kind: 'queue' });
               }
@@ -372,7 +383,8 @@ function AppShell() {
       </main>
       {(route.kind === 'page' || route.kind === 'todo') && (
         <footer className="policy-footer">
-          {!(task && route.kind === 'page' && !taskCapabilities(task).fill) && (
+          {!(task && route.kind === 'page' && !taskCapabilities(task).fill) &&
+            !(runningStrategy?.unrestricted ?? state.preferences.unrestrictedMode) && (
             <label>
               已有答案
               <select
@@ -393,7 +405,9 @@ function AppShell() {
           <small>
             {task && route.kind === 'page' && !taskCapabilities(task).fill
               ? '只读页不会修改答案'
-              : '填写前核验页面，提交后核验结果'}
+              : (runningStrategy?.unrestricted ?? state.preferences.unrestrictedMode)
+                ? '本次策略：自动识别 · 覆盖重做 · 提交'
+                : '填写前核验页面，提交后核验结果'}
           </small>
         </footer>
       )}

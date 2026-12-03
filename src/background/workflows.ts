@@ -9,7 +9,7 @@ import type {
 } from '../domain';
 import { requiresTextRecognition } from '../image-content';
 import { TEXT_PROCESSING_VERSION } from '../domain';
-import { completeAnswer } from '../answers';
+import { canSolveQuestion, completeAnswer } from '../answers';
 import { existingAnswersDigest } from '../preparation';
 import { taskIdentifiers, matchesTaskFrameKey } from '../task-context';
 import { state, persist } from './store';
@@ -99,6 +99,7 @@ export function cancelChangedWorkflow(
       cancelWorkflow();
   }
 }
+/** Validate a manual step against its current account, task and preparation. */
 export function startTaskAction(
   taskId: string,
   action: TaskAction,
@@ -152,11 +153,8 @@ export function startTaskAction(
       throw new Error('请先读取任务并选择有效题目');
     if ((record.resultRevision ?? 0) !== (expectedRevision ?? 0))
       throw new Error('题目结果已更新，请重新打开详情');
-    if (
-      action === 'solve-question' &&
-      record.snapshot.questions.find((question) => question.id === questionId)
-        ?.issues.length
-    )
+    const question = record.snapshot.questions.find((item) => item.id === questionId)!;
+    if (action === 'solve-question' && !canSolveQuestion(question, record.snapshot.unrestricted))
       throw new Error('本题文字仍需确认，请先重新解密或人工复核');
   }
   if (active) {
@@ -368,7 +366,7 @@ async function execute(
         workflow.draftVerified ? '已核验上次草稿保存，未重复保存' : '上次草稿保存仍待确认，请到平台检查');
       return;
     }
-    if (!record?.snapshot || !record.proposals || !record.decoded)
+    if (!record?.snapshot || record.snapshot.unrestricted || !record.proposals || !record.decoded)
       throw new Error('候选已失效，请重新解密并生成答案');
     if (
       record.policy !== state.draftPolicy ||
@@ -387,6 +385,7 @@ async function execute(
         record.providerRevision,
         signal,
         runId,
+        record.policy,
         task.autoSubmitBestCandidate === true,
       );
       workflow.filled = true;

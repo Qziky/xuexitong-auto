@@ -153,6 +153,7 @@ beforeEach(async () => {
       onActivated: event('activated'),
       create: vi.fn(async () => ({ id: 2 })),
       update: vi.fn(async () => {}),
+      remove: vi.fn(async (tabId: number) => { listeners.removed!(tabId); }),
     },
     windows: { onFocusChanged: event('focused') },
   });
@@ -292,6 +293,7 @@ describe('实际后台入口的刷新调度', () => {
       'preserve',
       'submit',
       expect.any(Function),
+      undefined,
     );
     expect(mock.overview).not.toHaveBeenCalled();
   });
@@ -333,6 +335,22 @@ describe('实际后台入口的刷新调度', () => {
     expect(mock.startQueue).not.toHaveBeenCalled();
     expect(mock.store.state.preparations).toEqual({});
   });
+  it('设置入口持久化无限制模式，关闭时丢弃宽松候选并保留提交标记', async () => {
+    const state = mock.store.state;
+    state.recognition.imageStrategy = 'manual';
+    await send('preferences', { value: { unrestrictedMode: true } });
+    expect(state.preferences.unrestrictedMode).toBe(true);
+    expect(mock.store.persist).toHaveBeenLastCalledWith(true);
+    state.preparations.work = { snapshot: { unrestricted: true } };
+    state.workflows.work = { submitAttempted: true };
+    await send('preferences', { value: { unrestrictedMode: false } });
+    expect(state.preferences.unrestrictedMode).toBe(false);
+    expect(state.draftPolicy).toBe('preserve');
+    expect(state.recognition.imageStrategy).toBe('manual');
+    expect(state.preparations.work).toBeUndefined();
+    expect(state.workflows.work.submitAttempted).toBe(true);
+    expect(mock.acceptQueue).not.toHaveBeenCalled();
+  });
   it('unrelated login tabs do not pause learning, but login loss in its tab does', async () => {
     mock.store.state.learning = {
       ...initialState().learning,
@@ -361,6 +379,24 @@ describe('实际后台入口的刷新调度', () => {
     );
     expect(mock.store.state.learning.phase).toBe('paused');
     expect(mock.store.state.learning.note).toBe('登录失效或账号已变化');
+  });
+
+  it('intentional retirement skips cancellation, while manually closing the current learning tab pauses', async () => {
+    const { queueOpenedTabs, retireQueueTab } = await import('../src/background/owned-tabs');
+    const state = mock.store.state;
+    state.learning.phase = 'running';
+    state.learning.tabId = 12;
+    state.preparations.old = { tabId: 10 };
+    queueOpenedTabs.add(10);
+
+    await retireQueueTab(10);
+    expect(state.learning.phase).toBe('running');
+    expect(mock.cancelPreparation).not.toHaveBeenCalled();
+
+    listeners.removed!(12);
+    await flush();
+    expect(state.learning.phase).toBe('paused');
+    expect(state.learning.note).toBe('前台学习标签页已关闭');
   });
 
   it.each([

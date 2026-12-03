@@ -3,6 +3,8 @@ import {
   readPageStatus,
   textOf,
   taskKeyFromUrl,
+  questionRoots,
+  questionId,
 } from './page-parser';
 import { classifyTaskPage } from './task-context';
 import { detectVerification } from './platform-access';
@@ -20,8 +22,7 @@ export function describeFrame(
 ): FrameInfo {
   const verificationRequired = Boolean(detectVerification(url, doc));
   const loginRequired = Boolean(doc.querySelector('input[type="password"]'));
-  const modern = doc.querySelectorAll('.questionLi');
-  const questions = modern.length ? modern : doc.querySelectorAll('.TiMu');
+  const questions = questionRoots(doc);
   const hasQuestions =
     !verificationRequired && !loginRequired && questions.length > 0;
   const status = hasQuestions ? readPageStatus(doc, url) : undefined;
@@ -31,7 +32,7 @@ export function describeFrame(
           taskKeyFromUrl(url, doc),
           status,
           [...questions].map((q) => [
-            q.id,
+            questionId(q),
             q.textContent,
             [
               ...q.querySelectorAll<HTMLInputElement>('input,textarea,select'),
@@ -98,7 +99,11 @@ export function describeFrame(
     top,
     accountId: extractAccount(doc, cookie),
     taskKey: taskKeyFromUrl(url, doc),
-    adapter: hasQuestions ? (modern.length ? 'modern' : 'legacy') : undefined,
+    adapter: hasQuestions
+      ? questions.some((root) => root.matches('.questionLi'))
+        ? 'modern'
+        : 'legacy'
+      : undefined,
     loginRequired,
     verificationRequired,
     taskKind: classifyTaskPage(url, doc.referrer, doc.title),

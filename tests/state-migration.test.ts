@@ -2,8 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { initialState, type TaskRecord } from '../src/domain';
 import { migrateState } from '../src/state-migration';
 import { recognitionDefaults } from '../src/recognition-settings';
-import { createQueue } from '../src/queue';
+import { createQueue, runStrategy } from '../src/queue';
 describe('schema 2 升级', () => {
+  it('仅接受布尔 true，关闭无限制模式可恢复已保存的 OCR 和草稿策略', () => {
+    const old = {
+      schema: 2,
+      draftPolicy: 'preserve',
+      recognition: { strategy: 'ocr-only', imageStrategy: 'manual', validateOcr: true },
+    };
+    expect(migrateState(old).preferences.unrestrictedMode).toBe(false);
+    expect(migrateState({ ...old, preferences: { unrestrictedMode: 'true' } }).preferences.unrestrictedMode).toBe(false);
+    const on = migrateState({ ...old, preferences: { unrestrictedMode: true } });
+    expect(on.preferences.unrestrictedMode).toBe(true);
+    const enabled = runStrategy(on.recognition, true, on.draftPolicy, 'draft');
+    expect(enabled).toMatchObject({ policy: 'overwrite', goal: 'submit', recognition: { strategy: 'ocr-first', imageStrategy: 'vision-first', validateOcr: true } });
+    const off = migrateState({ ...on, preferences: { ...on.preferences, unrestrictedMode: false } });
+    expect(runStrategy(off.recognition, false, off.draftPolicy, 'draft')).toMatchObject({
+      policy: 'preserve', goal: 'draft', recognition: old.recognition,
+    });
+  });
   it('旧设置采用 OCR→多模态、开启校验、共用服务，部分字段补默认并保持 schema 2', () => {
     const {
       recognition: _recognition,

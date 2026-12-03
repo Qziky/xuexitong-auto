@@ -1,7 +1,7 @@
-import type { AnswerProposal, PageSnapshot, TaskRecord } from '../domain';
+import type { AnswerProposal, DraftPolicy, PageSnapshot, TaskRecord } from '../domain';
 import { isTextEntryType } from '../domain';
 import type { Binding } from '../messages';
-import { completeAnswer, readbackMatches, existingProposal } from '../answers';
+import { canSubmitQuestion, canWriteQuestion, readbackMatches, existingProposal } from '../answers';
 import { assertTaskCapability } from '../page-workspace';
 import { existingAnswersDigest } from '../preparation';
 import { serverDraftMatches } from '../draft-verification';
@@ -42,6 +42,7 @@ export async function assertCurrent(
   await guardTask(ref, task, signal);
   const current = await frameCall<PageSnapshot | undefined>(ref, {
     op: 'extract',
+    ...(expected.unrestricted ? { unrestricted: true } : {}),
   });
   if (
     !current ||
@@ -62,13 +63,14 @@ export async function assertCurrent(
 export function writableAnswers(
   page: PageSnapshot,
   proposals: AnswerProposal[],
+  unrestricted = false,
 ): AnswerProposal[] {
   return proposals.filter((a) => {
     const q = page.questions.find((q) => q.id === a.questionId);
+    if (unrestricted) return Boolean(q && canSubmitQuestion(q, a, true, true));
     return (
       q &&
-      !q.issues.length &&
-      q.type !== 'unsupported' &&
+      canWriteQuestion(q) &&
       (isTextEntryType(q.type)
         ? a.blanks?.length === q.blanks.length && a.blanks.some((v) => v.trim())
         : a.optionIds?.length &&
@@ -76,7 +78,7 @@ export function writableAnswers(
     );
   });
 }
-/** 保留已有答案，逐题填写，并核对回读内容及整份答案的完整性。 */
+/** 按本轮策略逐题填写，并核对回读与候选答案是否一致。 */
 export async function fillBound(
   ref: Pick<FrameRef, 'tabId' | 'frameId'>,
   task: TaskRecord,
@@ -85,13 +87,15 @@ export async function fillBound(
   digest: string,
   revision: number,
   signal: AbortSignal,
-  runId?: string,
+  runId: string | undefined,
+  policy: DraftPolicy,
   allowBestCandidate = false,
+  unrestricted = false,
 ): Promise<{ readback: PageSnapshot; verified: boolean; complete: boolean }> {
   assertTaskCapability(task, 'fill');
   proposals = proposals.map((answer) => {
     const question = page.questions.find((q) => q.id === answer.questionId)!;
-    if (state.draftPolicy !== 'preserve') return answer;
+    if (policy !== 'preserve') return answer;
     if (!isTextEntryType(question.type))
       return question.existing.length ? existingProposal(question) : answer;
     return {
@@ -103,7 +107,7 @@ export async function fillBound(
       ),
     };
   });
-  await assertCurrent(ref, task, page, digest, revision, signal, runId);
+  let current = await assertCurrent(ref, task, page, digest, revision, signal, runId);
   const binding: Binding = {
     operationId: runId,
     taskKey: page.taskKey,
@@ -111,7 +115,7 @@ export async function fillBound(
     accountId: task.accountId,
     existingDigest: digest,
   };
-  const writable = writableAnswers(page, proposals);
+  const writable = writableAnswers(page, proposals, unrestricted);
   for (const q of page.questions.filter(
     (q) => !writable.some((a) => a.questionId === q.id),
   ))
@@ -134,7 +138,17 @@ export async function fillBound(
       op: 'fill',
       binding: { ...binding, existingDigest: expectedDigest },
       proposals: [answer],
+      ...(unrestricted ? { unrestricted } : {}),
     });
+    if (unrestricted) {
+      const otherQuestions = (snapshot: PageSnapshot) => ({
+        ...snapshot,
+        questions: snapshot.questions.filter((q) => q.id !== answer.questionId),
+      });
+      if (existingAnswersDigest(otherQuestions(current)) !== existingAnswersDigest(otherQuestions(after)))
+        throw new Error('填写期间其他题的已有答案已变化，已停止后续写入');
+    }
+    current = after;
     expectedDigest = existingAnswersDigest(after);
     operationEvent(
       runId,
@@ -166,6 +180,7 @@ export async function fillBound(
   updateOperation(runId, '正在回读核对填写结果', { stage: 'readback' });
   const readback = await frameCall<PageSnapshot | undefined>(ref, {
     op: 'extract',
+    ...(unrestricted ? { unrestricted } : {}),
   });
   if (!readback) throw new Error('无法回读填写结果');
   const verified =
@@ -187,10 +202,11 @@ export async function fillBound(
     complete:
       verified &&
       page.questions.every((q) =>
-        completeAnswer(
+        canSubmitQuestion(
           q,
           proposals.find((a) => a.questionId === q.id),
           allowBestCandidate,
+          unrestricted,
         ),
       ),
   };

@@ -48,6 +48,7 @@ export function preparationMatches(
     record.workflowVersion === TEXT_PROCESSING_VERSION &&
     ['ready', 'review', 'filled'].includes(record.phase) &&
     record.snapshot &&
+    !record.snapshot.unrestricted &&
     record.proposals &&
     record.snapshot.questions.every(
       (question) =>

@@ -37,14 +37,14 @@ export type FrameCommand =
   | { op: 'html' }
   | { op: 'catalog-menu' }
   | { op: 'catalog-open'; id: string; fingerprint: string }
-  | { op: 'extract' }
+  | { op: 'extract'; unrestricted?: boolean }
   | {
       op: 'image-resource';
       binding: Binding;
       imageId: string;
       resourceKey: string;
     }
-  | { op: 'fill'; binding: Binding; proposals: AnswerProposal[] }
+  | { op: 'fill'; binding: Binding; proposals: AnswerProposal[]; unrestricted?: boolean }
   | { op: 'draft'; binding: Binding }
   | { op: 'submit'; binding: Binding }
   | { op: 'confirm'; binding?: Binding; taskKey: string }

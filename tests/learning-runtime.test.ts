@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { initialState, type LearningItem } from '../src/domain';
+import { initialState, type LearningItem, type LearningQueue } from '../src/domain';
+import type { DiscoveryIO } from '../src/background/learning-discovery';
 import { platformBlockFor } from '../src/platform-access';
 let s = initialState();
 let api: typeof import('../src/background/learning');
@@ -188,6 +189,7 @@ beforeEach(async () => {
       create: vi.fn(async () => ({ id: 10 })),
       update: vi.fn(async (id: number) => ({ id })),
       query: vi.fn(async () => [{ id: 10 }]),
+      remove: vi.fn(async () => {}),
     },
   });
   api = await import('../src/background/learning');
@@ -223,6 +225,38 @@ async function start() {
     ),
   );
 }
+it('retires replaced chapter tabs, keeps the original and reused tabs, and tolerates a manual close', async () => {
+  const chapters = [
+    { tabId: 1, opened: false },
+    { tabId: 10, opened: true },
+    { tabId: 10, opened: false },
+    { tabId: 11, opened: true },
+    { tabId: 12, opened: true },
+  ];
+  discovery.mockImplementation(async (queue: LearningQueue, _signal: AbortSignal, io: DiscoveryIO) => {
+    const chapter = chapters[queue.index];
+    if (!chapter) {
+      queue.discovered = true;
+      return;
+    }
+    await io.adoptTab!(chapter.tabId, chapter.opened);
+    queue.items.push({ ...item(`chapter-${queue.index}`), phase: 'done' });
+  });
+  const replacements: (number | undefined)[] = [];
+  vi.mocked(chrome.tabs.remove).mockImplementation(async (id) => {
+    const tabId = Array.isArray(id) ? id[0] : id;
+    replacements.push(s.learning.tabId);
+    if (tabId === 11) throw new Error('No tab with id: 11');
+  });
+
+  api.startLearning(['c'], 'video', 'draft', 'preserve');
+  s.learning.tabId = 1;
+  await vi.waitFor(() => expect(s.learning.phase).toBe('done'));
+
+  expect(s.learning.index).toBe(chapters.length);
+  expect(vi.mocked(chrome.tabs.remove).mock.calls).toEqual([[10], [11]]);
+  expect(replacements).toEqual([11, 12]);
+});
 it('verifies an owning completion marker before video end and drops duplicate or old-lease events', async () => {
   useLoadedPage = true;
   await start();
@@ -1077,6 +1111,7 @@ it('standard playback question drafts block that item without claiming its task 
     undefined,
     { tabId: 10 },
     s.learning.id,
+    expect.objectContaining({ unrestricted: false, policy: 'preserve' }),
   );
   expect(s.tasks.find((t) => t.id === taskId)).toMatchObject({
     type: 'quiz',
@@ -1090,7 +1125,7 @@ it('standard playback question drafts block that item without claiming its task 
   expect(s.learning.items[0]!.phase).toBe('review');
   expect(s.learning.items[0]!.platformComplete).not.toBe(true);
 });
-it('links chapter quiz work to the owning foreground learning queue', async () => {
+it('links chapter quiz work to its foreground learning queue and preserves the captured mode', async () => {
   const quiz = {
     ...item('chapter-quiz', 'quiz'),
     task: {
@@ -1106,7 +1141,9 @@ it('links chapter quiz work to the owning foreground learning queue', async () =
     },
   };
   chapterItems = [quiz];
-  api.startLearning(['c'], 'both', 'submit', 'preserve');
+  s.preferences.unrestrictedMode = true;
+  api.startLearning(['c'], 'both', 'draft', 'preserve');
+  s.preferences.unrestrictedMode = false;
   await vi.waitFor(() => expect(queueStart).toHaveBeenCalledOnce());
   expect(queueStart).toHaveBeenCalledWith(
     ['quiz-task'],
@@ -1115,7 +1152,52 @@ it('links chapter quiz work to the owning foreground learning queue', async () =
     undefined,
     undefined,
     s.learning.id,
+    expect.objectContaining({ unrestricted: true, policy: 'overwrite', goal: 'submit', forceFreshAnswers: true }),
   );
+
+  const { queueOpenedTabs } = await import('../src/background/owned-tabs');
+  queueOpenedTabs.add(20);
+  s.queue.learningId = s.learning.id;
+  s.queue.items = [{ taskId: 'quiz-task', stage: 'submitted', tabId: 20, ownedTab: true }];
+  s.queue.phase = 'done';
+  doneOnServer = true;
+  const phaseAtRemoval: LearningItem['phase'][] = [];
+  vi.mocked(chrome.tabs.remove).mockImplementation(async () => {
+    phaseAtRemoval.push(s.learning.items[0]!.phase);
+  });
+  api.continueLearning();
+  await vi.waitFor(() => expect(s.learning.phase).toBe('done'));
+  expect(chrome.tabs.remove).toHaveBeenCalledExactlyOnceWith(20);
+  expect(phaseAtRemoval).toEqual(['done']);
+});
+it('retains chapter quiz child tabs when submission or draft persistence is unconfirmed', async () => {
+  await start();
+  const quiz: LearningItem = {
+    ...item('chapter-quiz', 'quiz'),
+    phase: 'review',
+    task: {
+      id: 'quiz-task',
+      accountId: 'a',
+      courseId: 'c',
+      platformId: '900',
+      type: 'quiz' as const,
+      status: 'review' as const,
+      title: 'Chapter quiz',
+      url: base,
+      source: { url: base, at: 1, label: 'test' },
+    },
+  };
+  chapterItems = [quiz];
+  s.learning.items = [quiz];
+  const { queueOpenedTabs } = await import('../src/background/owned-tabs');
+  queueOpenedTabs.add(20);
+  s.queue.learningId = s.learning.id;
+  s.queue.items = [{ taskId: 'quiz-task', stage: 'review', tabId: 20, ownedTab: true }];
+  s.queue.phase = 'done';
+  api.continueLearning();
+  await vi.waitFor(() => expect(s.learning.phase).toBe('done'));
+  expect(s.learning.items[0]!.phase).toBe('review');
+  expect(chrome.tabs.remove).not.toHaveBeenCalled();
 });
 it('an expired lease cannot send events into a resumed verification phase', async () => {
   await start();

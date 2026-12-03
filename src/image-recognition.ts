@@ -251,7 +251,8 @@ export async function restoreQuestionImages(
                                   strategy,
                                   validate: settings.validateOcr,
                                   context: formulaImageContext(question, image),
-                                  version: 7,
+                                  unrestricted: settings.unrestricted === true,
+                                  version: 8,
                                 }),
                               );
                               const cached = recognitionCache.get(cacheKey);

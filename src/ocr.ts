@@ -6,6 +6,8 @@ import {
   type RecognitionAttempt,
   type RecognitionSettings,
   type RecognitionTrace,
+  type QuestionImage,
+  type QuestionRecord,
 } from './domain';
 import { hashText, safePageUrl } from './security';
 import {
@@ -18,9 +20,10 @@ import { transcribeSegments, resetVisionCapability } from './vision';
 import type { VisionScope } from './vision';
 import { ProviderError } from './provider';
 import type { ProgressSink } from './progress';
-import { placeholdersPreserved, stripImageResources } from './image-content';
+import { answerImages, placeholdersPreserved, stripImageResources } from './image-content';
 import type { ImageSourceReader } from './image-loader';
 import { restoreQuestionImages } from './image-recognition';
+import { imageMaterials } from './image-materials';
 
 import { ResourcePool, type ResourceLease, boundedMap } from './resource-pool';
 import {
@@ -321,6 +324,8 @@ export async function recognizeText(
   });
 }
 interface Segment {
+  question: QuestionRecord;
+  optionId?: string;
   id: string;
   text: string;
   label: string;
@@ -331,6 +336,36 @@ interface Segment {
   set(text: string): void;
   issue(reason: string): void;
 }
+/** Bind the rendered font segment to its original question and option. */
+async function keepRenderedSegment(page: PageSnapshot, segment: Segment, family: string, signal?: AbortSignal): Promise<void> {
+  const id = `q${segment.question.id}:rendered:${segment.id}`;
+  const image: QuestionImage = {
+    id,
+    part: segment.optionId ? 'option' : 'stem',
+    optionId: segment.optionId,
+    placeholder: `〔文字图${segment.id.slice(1)}〕`,
+    resourceKey: id,
+  };
+  const canvas = renderText(segment.text, family, 54);
+  try {
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    checkCancelled(signal);
+    if (!blob) return;
+    image.material = await imageMaterials.save(blob, page, image, canvas);
+    checkCancelled(signal);
+    (segment.question.images ??= []).push(image);
+    segment.set([image.placeholder, ...(segment.text.match(/〔图片\d+〕/g) ?? [])].join(' '));
+    segment.trace.attempts.push({
+      engine: 'image', success: true, contentKind: 'image', text: image.placeholder,
+      reason: '混淆文字转录待检查，作答时附带渲染图',
+    });
+    segment.trace.source = 'image';
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+/** Restore font-obfuscated text and retain rendered evidence for a relaxed run. */
 async function restoreTextSnapshot(
   raw: PageSnapshot,
   assetBase: string,
@@ -355,6 +390,7 @@ async function restoreTextSnapshot(
       const trace: RecognitionTrace = { attempts: [] };
       question.recognition.stem = trace;
       segments.push({
+        question,
         id: `f${segments.length + 1}`,
         text: question.stem,
         label: `第 ${question.number} 题题干`,
@@ -377,6 +413,8 @@ async function restoreTextSnapshot(
       const trace: RecognitionTrace = { attempts: [] };
       question.recognition.options[option.id] = trace;
       segments.push({
+        question,
+        optionId: option.id,
         id: `f${segments.length + 1}`,
         text: option.text,
         label: `第 ${question.number} 题选项 ${option.label}`,
@@ -504,7 +542,8 @@ async function restoreTextSnapshot(
             marker: segment.markerContext,
             validate: settings.validateOcr,
             strategy: settings.strategy,
-            version: 5,
+            unrestricted: settings.unrestricted === true,
+            version: 6,
           }),
         );
         const emit: ProgressSink = (note, detail = {}) =>
@@ -703,13 +742,22 @@ async function restoreTextSnapshot(
       },
       signal,
     );
-    for (const segment of segments.filter((s) => !s.trace.source))
+    for (const segment of segments.filter((s) => !s.trace.source)) {
       segment.issue(
         segment.trace.attempts
           .filter((a) => !a.success)
           .map((a) => a.reason)
           .join('；') || '未确认文字',
       );
+      if (settings.unrestricted) {
+        try {
+          await keepRenderedSegment(page, segment, family, signal);
+        } catch (error) {
+          checkCancelled(signal);
+          segment.trace.attempts.push({ engine: 'image', success: false, reason: String(error) });
+        }
+      }
+    }
     checkCancelled(signal);
     pulse?.('文字识别结束，正在汇总复核结果', {
       code: 'recognition-end',
@@ -788,6 +836,7 @@ export async function recognizeRaster(
   });
 }
 
+/** Assemble text and image evidence without leaking relaxed results into strict mode. */
 export async function restoreSnapshot(
   raw: PageSnapshot,
   assetBase: string,
@@ -877,19 +926,29 @@ export async function restoreSnapshot(
     if (failure?.status === 'rejected') throw failure.reason;
     checkCancelled(signal);
     const page = (results[0] as PromiseFulfilledResult<PageSnapshot>).value;
+    if (settings.unrestricted) page.unrestricted = true;
     const images = (results[1] as PromiseFulfilledResult<PageSnapshot>).value;
     for (const q of page.questions) {
       if (!q.images?.length) continue;
       const imageQuestion = images.questions.find(
-        (candidate) => candidate.id === q.id,
+        (candidate) => candidate.number === q.number,
       )!;
-      q.images = imageQuestion.images ?? q.images;
-      q.recognition!.images = imageQuestion.recognition?.images ?? {};
+      const originalImages = imageQuestion.images ?? [];
+      const originalIds = new Set(originalImages.map((image) => image.id));
+      const rendered = q.images.filter((image) => !originalIds.has(image.id));
+      q.images = [...originalImages, ...rendered];
+      q.recognition!.images = {
+        ...imageQuestion.recognition?.images,
+        ...Object.fromEntries(rendered.map((image) => [image.id, {
+          source: 'image',
+          attempts: [{ engine: 'image', success: true, contentKind: 'image', text: image.placeholder }],
+        } satisfies RecognitionTrace])),
+      };
       q.issues = q.issues.filter(
         (issue) => issue !== '题目文字识别需检查（图片待识别）',
       );
       for (const optionId of [undefined, ...q.options.map((o) => o.id)]) {
-        const parts = q.images.filter((image) => image.optionId === optionId);
+        const parts = originalImages.filter((image) => image.optionId === optionId);
         if (!parts.length) continue;
         const trace =
           optionId === undefined
@@ -949,6 +1008,21 @@ export async function restoreSnapshot(
         else q.options.find((o) => o.id === optionId)!.text = text;
       }
       q.issues = [...new Set(q.issues)];
+    }
+    if (settings.unrestricted) {
+      for (const q of page.questions) {
+        const original = raw.questions.find((item) => item.number === q.number)!;
+        const recognized = (trace: RecognitionTrace | undefined) =>
+          trace?.attempts.some((attempt) => attempt.success);
+        q.blockers = {
+          ...q.blockers,
+          material: q.blockers?.material ||
+            (original.obfuscated && !recognized(q.recognition?.stem)) ||
+            original.options.some((option) => option.obfuscated && !recognized(q.recognition?.options[option.id])) ||
+            answerImages(q).some((image) => !image.material) ||
+            q.options.some((option) => !option.text.trim()),
+        };
+      }
     }
     stripImageResources(page);
     return page;
