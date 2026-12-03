@@ -1,4 +1,44 @@
 import type { AnswerProposal, AnswerSettings, QuestionRecord } from './domain';
+import { answerImages } from './image-content';
+
+export const MAX_ANSWER_IMAGE_BYTES = 24_000_000;
+
+/** Keep text requests independent of vision failures and cap image batches by bytes. */
+function answerBatches(
+  questions: QuestionRecord[],
+  size: number,
+  unrestricted: boolean,
+): QuestionRecord[][] {
+  const batches: QuestionRecord[][] = [];
+  const groups = unrestricted
+    ? [
+        questions.filter((q) => !answerImages(q).length),
+        questions.filter((q) => answerImages(q).length),
+      ]
+    : [questions];
+  for (const group of groups) {
+    let batch: QuestionRecord[] = [];
+    let bytes = 0;
+    for (const question of group) {
+      const next = answerImages(question).reduce(
+        (sum, image) => sum + (image.material?.byteLength ?? 0),
+        0,
+      );
+      if (
+        batch.length &&
+        (batch.length >= size || bytes + next > MAX_ANSWER_IMAGE_BYTES)
+      ) {
+        batches.push(batch);
+        batch = [];
+        bytes = 0;
+      }
+      batch.push(question);
+      bytes += next;
+    }
+    if (batch.length) batches.push(batch);
+  }
+  return batches;
+}
 
 /** Run bounded batches, retaining batch order and cancelling siblings on failure. */
 export async function solveAnswerBatches(
@@ -20,11 +60,14 @@ export async function solveAnswerBatches(
     batch: QuestionRecord[],
     done: number,
   ) => void | Promise<void>,
+  continueAfterFailure = false,
 ): Promise<{ answers: AnswerProposal[]; error?: unknown }> {
   if (signal.aborted) throw new Error('操作已取消');
-  const batches: QuestionRecord[][] = [];
-  for (let index = 0; index < questions.length; index += settings.batchSize)
-    batches.push(questions.slice(index, index + settings.batchSize));
+  const batches = answerBatches(
+    questions,
+    settings.batchSize,
+    continueAfterFailure,
+  );
   const controller = new AbortController();
   const results: AnswerProposal[][] = [];
   let cursor = 0,
@@ -57,7 +100,7 @@ export async function solveAnswerBatches(
         await reports;
       } catch (error) {
         if (failure === undefined) failure = error;
-        controller.abort();
+        if (!continueAfterFailure) controller.abort();
       }
     }
   }

@@ -18,6 +18,9 @@ import { recognitionDefaults } from '../src/recognition-settings';
 import { PlatformAccessError } from '../src/platform-access';
 import { stripImageResources } from '../src/image-content';
 import { restoreSnapshot } from '../src/ocr';
+import { runStrategy } from '../src/queue';
+import { solveBatch } from '../src/provider';
+import { canSolveQuestion } from '../src/answers';
 
 const mock = vi.hoisted(() => ({ transcribe: vi.fn() }));
 vi.mock('../src/vision', () => ({ transcribeSegments: mock.transcribe }));
@@ -447,6 +450,33 @@ describe('题目原始图片与公式识别', () => {
       (await imageMaterials.read(question.images![0]!.material!)).type,
     ).toBe('image/png');
     expect(JSON.stringify(result)).not.toMatch(/data:image|base64|"blob"/);
+  });
+  it('无限制运行临时启用手动图片配置的兜底，并把未转录原图发给视觉作答', async () => {
+    const settings: RecognitionSettings = { ...DEFAULT_RECOGNITION, imageStrategy: 'manual' };
+    const strategy = runStrategy(settings, true, 'preserve', 'submit');
+    mock.transcribe.mockResolvedValue(new Map([['q10:image1', {
+      engine: 'vision', success: false, contentKind: 'unsupported', reason: '图表',
+    }]]));
+    const result = await restoreSnapshot(page(), '/ocr', undefined, undefined, strategy.recognition, provider);
+    const q = result.questions[0]!;
+    expect(canSolveQuestion(q, true)).toBe(true);
+    expect(q.recognition?.images?.['q10:image1']?.source).toBe('image');
+    fetcher.mockResolvedValueOnce(new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({
+        answers: [{ questionId: '10', blanks: ['7'], needsReview: false, explanation: '读图' }],
+      }) } }],
+    })));
+    const vision = { ...provider, baseUrl: 'https://vision.example.test/v1' };
+    await expect(solveBatch(provider, [q], strategy.policy, undefined, undefined, 0, vision))
+      .resolves.toMatchObject([{ blanks: ['7'] }]);
+    const [url, request] = fetcher.mock.calls.at(-1)!;
+    expect(url).toBe('https://vision.example.test/v1/chat/completions');
+    expect(JSON.parse(request.body).messages[1].content).toContainEqual({
+      type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' },
+    });
+    const ordinary = await restoreSnapshot(page(), '/ocr', undefined, undefined, settings, provider);
+    expect(ordinary.questions[0]!.images![0]!.material).toBeUndefined();
+    expect(canSolveQuestion(ordinary.questions[0]!)).toBe(false);
   });
   it('原图保存失败不能冒充材料已准备', async () => {
     mock.transcribe.mockResolvedValue(new Map());

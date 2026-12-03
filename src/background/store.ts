@@ -19,6 +19,7 @@ import { validateLearningSettings } from '../learning-settings';
 import { validateAnswerSettings } from '../answer-settings';
 import { stripImageResources } from '../image-content';
 import { diffState } from '../state-sync';
+import { queueOpenedTabs } from './owned-tabs';
 import {
   invalidateCandidates,
   usesRecognitionEngine,
@@ -35,9 +36,10 @@ import {
 export let state: AppState = initialState();
 export let provider: ProviderConfig = { ...DEFAULT_PROVIDER };
 export let visionProvider: ProviderConfig = { ...DEFAULT_PROVIDER };
-export function effectiveVisionProvider(): ProviderConfig {
+/** Resolve the vision provider for the current or captured service selection. */
+export function effectiveVisionProvider(service = state.recognition.visionService): ProviderConfig {
   return structuredClone(
-    state.recognition.visionService === 'independent'
+    service === 'independent'
       ? visionProvider
       : provider,
   );
@@ -81,6 +83,7 @@ export function stateSnapshot(): AppState {
   publishState(true);
   return structuredClone(state);
 }
+/** Restore durable settings and only admit strictly reusable session results. */
 export async function initStore(): Promise<void> {
   if (saveTimer) clearTimeout(saveTimer);
   if (publishTimer) clearTimeout(publishTimer);
@@ -102,7 +105,15 @@ export async function initStore(): Promise<void> {
     visionProvider?: ProviderConfig;
   };
   state = migrateState(saved.app);
-  const session = await chrome.storage.session.get('preparations');
+  const session = await chrome.storage.session.get([
+    'preparations',
+    'queueOpenedTabs',
+  ]);
+  queueOpenedTabs.clear();
+  if (Array.isArray(session.queueOpenedTabs)) {
+    for (const tabId of session.queueOpenedTabs)
+      if (Number.isInteger(tabId)) queueOpenedTabs.add(tabId);
+  }
   state.preparations = Object.fromEntries(
     Object.entries(session.preparations ?? {})
       .filter(
@@ -110,7 +121,8 @@ export async function initStore(): Promise<void> {
           (value as import('../domain').TaskPreparation).accountId ===
             state.accountId &&
           (value as import('../domain').TaskPreparation).workflowVersion ===
-            TEXT_PROCESSING_VERSION,
+            TEXT_PROCESSING_VERSION &&
+          !(value as import('../domain').TaskPreparation).snapshot?.unrestricted,
       )
       .map(([id, value]) => {
         const record = value as import('../domain').TaskPreparation;
@@ -299,6 +311,7 @@ export function persist(critical = false): Promise<void> {
         preparations,
         workspaces,
         currentPage,
+        queueOpenedTabs: [...queueOpenedTabs],
       });
     });
   return writes;

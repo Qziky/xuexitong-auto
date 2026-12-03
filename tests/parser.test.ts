@@ -9,12 +9,37 @@ import {
 import { inertDocument, parseScanDocument } from '../src/scan-parser';
 import type { CourseRecord } from '../src/domain';
 import { hashText } from '../src/security';
+import { describeFrame } from '../src/frame-description';
+import { canWriteQuestion } from '../src/answers';
 const fixture = (name: string) =>
   readFileSync(resolve(process.cwd(), `tests/fixtures/${name}.html`), 'utf8');
 const URL_OLD =
   'https://mooc1.chaoxing.com/mooc-ans/api/work?courseid=100&clazzId=200&workId=900';
 const URL_NEW =
   'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork?courseId=100&classId=200&workId=901';
+
+it('混合题根只计一次嵌套副本，无法唯一绑定的选择组不能写入', () => {
+  const doc = inertDocument(`
+    <div class="workTitle">未交 · 共 3 道题</div>
+    <div class="questionLi" id="question101"><div class="TiMu">
+      <div class="mark_name">第一题</div><textarea id="answer101"></textarea>
+    </div></div>
+    <div class="TiMu" data="102"><div class="Zy_TItle">第二题</div>
+      <label><input type="radio" name="q102" value="a">甲</label>
+      <label><input type="radio" name="q102" value="b" checked>乙</label>
+    </div>
+    <div class="questionLi" id="question103" typename="单选题">
+      <div class="mark_name">第三题</div>
+      <div role="radiogroup"><button role="radio" aria-checked="false" data-value="a">甲</button></div>
+      <div role="radiogroup"><button role="radio" aria-checked="true" data-value="b">乙</button></div>
+    </div>`);
+  const page = extractPage(doc, URL_NEW)!;
+  expect(page.questions.map((q) => q.id)).toEqual(['101', '102', '103']);
+  expect(page.expectedQuestionCount).toBe(3);
+  expect(describeFrame(doc, URL_NEW, true).taskSummary?.questionCount).toBe(3);
+  expect(page.questions[1]).toMatchObject({ type: 'single', existing: ['q102:o2'], issues: [] });
+  expect(canWriteQuestion(page.questions[2]!, true)).toBe(false);
+});
 
 describe('提交回执', () => {
   it.each(['script', 'textarea'])(

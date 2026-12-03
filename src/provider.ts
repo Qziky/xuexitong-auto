@@ -12,6 +12,7 @@ import { answerImages } from './image-content';
 import { materialDataUrl } from './image-materials';
 import { DEFAULT_ANSWER_SETTINGS, isTextEntryType } from './domain';
 import { answerSettingsDefaults, MAX_ANSWER_REQUESTS } from './answer-settings';
+import { MAX_ANSWER_IMAGE_BYTES } from './answer-batches';
 
 export class ProviderError extends Error {
   constructor(
@@ -452,7 +453,7 @@ export async function solveBatch(
             'response',
           );
         bytes += image.material.byteLength;
-        if (bytes > 24000000)
+        if (bytes > MAX_ANSWER_IMAGE_BYTES)
           throw new ProviderError(
             '本批原图材料过大，请分题重新作答',
             'response',

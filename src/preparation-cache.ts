@@ -15,6 +15,7 @@ export async function reusableQuestionIds(
     if (signal?.aborted) throw new DOMException('缓存检查已取消', 'AbortError');
   };
   cancelled();
+  if (page.unrestricted) return ids;
   await boundedMap(
     page.questions.filter(reusableQuestionText),
     4,

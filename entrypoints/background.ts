@@ -41,7 +41,7 @@ import {
   cancelChangedPreparation,
   cancelInactivePreparation,
 } from '../src/background/preparer';
-import { ownedTabs } from '../src/background/owned-tabs';
+import { forgetRemovedTab, ownedTabs } from '../src/background/owned-tabs';
 import {
   scheduleActiveTaskObservation,
   cancelTaskObservation,
@@ -829,7 +829,19 @@ export default defineBackground(() => {
             });
           return true;
         }
-        case 'complete-tasks':
+        case 'complete-tasks': {
+          const workspace = message.workspaceId
+            ? state.workspaces[message.workspaceId]
+            : undefined;
+          if (message.workspaceId && (
+            !workspace ||
+            state.currentPage?.workspaceId !== workspace.id ||
+            workspace.bindingRevision !== message.bindingRevision ||
+            workspace.task.accountId !== state.accountId ||
+            !workspace.capabilities.submit ||
+            message.ids?.length !== 1 ||
+            message.ids[0] !== workspace.task.id
+          )) throw new Error('当前页绑定已变化，请返回当前页后重试');
           cancelConnectionTests();
           return acceptQueue(
             message.ids,
@@ -839,7 +851,9 @@ export default defineBackground(() => {
               await pauseLearning(false, '已暂停学习，开始处理所选作业');
               await cancelWorkflowAndWait();
             },
+            workspace,
           );
+        }
         case 'cancel-workflow':
           cancelWorkflow(message.id);
           return true;
@@ -933,10 +947,21 @@ export default defineBackground(() => {
             state.recognition.visionConcurrency,
           );
         }
-        case 'preferences':
-          state.preferences = { ...state.preferences, ...message.value };
-          await persist();
+        case 'preferences': {
+          const value = message.value;
+          if (!value || typeof value !== 'object' ||
+            ('unrestrictedMode' in value && typeof value.unrestrictedMode !== 'boolean'))
+            throw new Error('无限制模式设置无效');
+          const changed = 'unrestrictedMode' in value &&
+            state.preferences.unrestrictedMode !== value.unrestrictedMode;
+          state.preferences = { ...state.preferences, ...value };
+          if (changed) {
+            for (const [id, record] of Object.entries(state.preparations))
+              if (record.snapshot?.unrestricted) delete state.preparations[id];
+          }
+          await persist(changed);
           return true;
+        }
         case 'open-task': {
           const task = state.tasks.find((t) => t.id === message.id);
           if (!task || !isChaoxingUrl(task.url))
@@ -1011,6 +1036,10 @@ export default defineBackground(() => {
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
     invalidateLearningFrames(tabId);
+    if (forgetRemovedTab(tabId)) {
+      scheduleActiveTaskObservation();
+      return;
+    }
     const childTabId =
       state.queue.learningId === state.learning.id &&
       state.queue.phase === 'running'
@@ -1021,7 +1050,6 @@ export default defineBackground(() => {
       state.learning.phase === 'running'
     )
       void pauseLearning(false, '前台学习标签页已关闭');
-    ownedTabs.delete(tabId);
     for (const w of Object.values(state.workflows))
       if (w.tabId === tabId && w.phase === 'running') cancelWorkflow(w.taskId);
     if (

@@ -12,7 +12,7 @@ import {
   QUESTION_TYPE_LABEL,
   type QuestionExportOptions,
 } from '../question-export';
-import { existingProposal } from '../answers';
+import { canSolveQuestion, existingProposal } from '../answers';
 import { requiresTextRecognition, answerImages } from '../image-content';
 import { RecognitionDetails, RecognitionSource } from './RecognitionDetails';
 import { MathText } from './MathText';
@@ -23,16 +23,19 @@ const savedViews = new Map<
   string,
   { filter: QuestionFilter; page: number; jump: string }
 >();
+/** Show recognition evidence and the steps available for this question. */
 export const QuestionCard = memo(function QuestionCard({
   question: q,
   reference,
   busy,
+  unrestricted = false,
   onAction,
   onConfirm,
 }: {
   question: QuestionRecord;
   reference?: AnswerProposal;
   busy: boolean;
+  unrestricted?: boolean;
   onAction(action: TaskAction, questionId?: string): void;
   onConfirm(
     questionId: string,
@@ -143,7 +146,7 @@ export const QuestionCard = memo(function QuestionCard({
           重新识别
         </button>
         <button
-          disabled={busy || q.issues.length > 0}
+          disabled={busy || !canSolveQuestion(q, unrestricted)}
           onClick={() => onAction('solve-question', q.id)}
         >
           重新作答
@@ -207,6 +210,7 @@ export const QuestionCard = memo(function QuestionCard({
     </article>
   );
 });
+/** Display question evidence, candidates and task-local navigation. */
 export function QuestionDetails({
   state,
   record,
@@ -372,6 +376,7 @@ export function QuestionDetails({
             question={q}
             reference={record.proposals?.find((p) => p.questionId === q.id)}
             busy={busy}
+            unrestricted={record.snapshot?.unrestricted}
             onAction={onAction}
             onConfirm={onConfirm}
           />

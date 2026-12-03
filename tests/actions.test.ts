@@ -49,6 +49,36 @@ function setup() {
 }
 afterEach(() => vi.unstubAllGlobals());
 describe('实际填写适配器', () => {
+  it('原生多选执行差集反选，唯一 ARIA 组选中新值并使用真实状态回读', async () => {
+    setup();
+    document.body.innerHTML = `
+      <div class="workTitle">未交</div>
+      <div class="questionLi" id="question101"><div class="mark_name">多选</div>
+        <label><input type="checkbox" value="a" checked>甲</label>
+        <label><input type="checkbox" value="b">乙</label>
+        <label><input type="checkbox" value="c" checked>丙</label>
+      </div>
+      <div class="TiMu" data="102"><div class="Zy_TItle">选择</div>
+        <div role="radiogroup">
+          <button type="button" role="radio" data-value="a" aria-checked="true">旧</button>
+          <button type="button" role="radio" data-value="b" aria-checked="false">新</button>
+        </div>
+      </div>`;
+    const group = document.querySelector('[role="radiogroup"]')!;
+    group.addEventListener('click', (event) => {
+      for (const option of group.children)
+        option.setAttribute('aria-checked', String(option === event.target));
+    });
+    const page = extractPage(document, url)!;
+    expect(page.questions.map((q) => q.type)).toEqual(['multiple', 'single']);
+    const readback = await fillPage({ taskKey: page.taskKey, fingerprint: page.fingerprint }, [
+      { questionId: '101', optionIds: ['q101:o2', 'q101:o3'], explanation: '', needsReview: true },
+      { questionId: '102', optionIds: ['q102:o2'], explanation: '', needsReview: false },
+    ], true);
+    expect([...document.querySelectorAll<HTMLInputElement>('input')].map((node) => node.checked)).toEqual([false, true, true]);
+    expect(group.lastElementChild?.getAttribute('aria-checked')).toBe('true');
+    expect(readback.questions.map((q) => q.existing)).toEqual([['q101:o2', 'q101:o3'], ['q102:o2']]);
+  });
   it('已确认的图片题可填写；回读图片改变后拒绝旧绑定', async () => {
     const { clicks } = setup();
     const image = document.createElement('img');

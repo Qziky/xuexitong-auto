@@ -359,9 +359,9 @@ export default defineContentScript({
             if (document.querySelector('.font-cxsecret')) {
               await Promise.race([
                 document.fonts.ready,
-                new Promise<void>((_, reject) =>
+                new Promise<void>((resolve, reject) =>
                   ctx.setTimeout(
-                    () => reject(new Error('页面字体加载超时')),
+                    () => command.unrestricted ? resolve() : reject(new Error('页面字体加载超时')),
                     10000,
                   ),
                 ),
@@ -387,7 +387,7 @@ export default defineContentScript({
             return result;
           }
           case 'fill':
-            return fillPage(command.binding, command.proposals);
+            return fillPage(command.binding, command.proposals, command.unrestricted === true);
           case 'draft':
             return pageButton(command.binding, 'draft');
           case 'submit':

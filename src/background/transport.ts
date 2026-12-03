@@ -676,12 +676,14 @@ export function delay(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', cancel, { once: true });
   });
 }
+/** Find and extract the account-bound task, optionally limiting it to one frame. */
 export async function taskFrame(
   tabId: number,
   platformId: string,
   signal?: AbortSignal,
   expectedTaskKey?: string,
   knownTaskKey?: string,
+  options?: { unrestricted?: boolean; frameId?: number },
 ): Promise<{ ref: FrameRef; page: PageSnapshot }> {
   const end = Date.now() + 45000;
   while (Date.now() < end) {
@@ -693,6 +695,7 @@ export async function taskFrame(
     for (const ref of all.filter(
       (f) =>
         f.adapter &&
+        (options?.frameId === undefined || f.frameId === options.frameId) &&
         (expectedTaskKey
           ? matchesTaskFrameKey(f, expectedTaskKey, knownTaskKey)
           : f.taskKey?.endsWith(`:work:${platformId}`)) &&
@@ -700,6 +703,7 @@ export async function taskFrame(
     )) {
       const page = await frameCall<PageSnapshot | undefined>(ref, {
         op: 'extract',
+        ...(options?.unrestricted ? { unrestricted: true } : {}),
       });
       if (page) return { ref, page };
     }

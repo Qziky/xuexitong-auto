@@ -1,9 +1,47 @@
 import type { AnswerProposal, DraftPolicy, QuestionRecord } from './domain';
 import { isTextEntryType } from './domain';
 
+/** Require usable question material while retaining strict-mode review checks. */
+export function canSolveQuestion(
+  q: QuestionRecord,
+  unrestricted = false,
+): boolean {
+  return (
+    q.type !== 'unsupported' &&
+    (unrestricted
+      ? !q.blockers?.material &&
+        /^\d+$/.test(q.id) &&
+        Boolean(q.stem.trim()) &&
+        (isTextEntryType(q.type) ? q.blanks.length > 0 : q.options.length >= 2)
+      : !q.issues.length)
+  );
+}
+
+/** Check real, unique write targets independently of the recognition outcome. */
+export function canWriteQuestion(
+  q: QuestionRecord,
+  unrestricted = false,
+): boolean {
+  if (q.type === 'unsupported') return false;
+  if (!unrestricted) return !q.issues.length;
+  if (!/^\d+$/.test(q.id) || q.blockers?.binding) return false;
+  const keys = isTextEntryType(q.type)
+    ? q.blanks.map((b) => b.id)
+    : q.options.map((o) => o.key);
+  return (
+    keys.length >= (isTextEntryType(q.type) ? 1 : 2) &&
+    new Set(keys).size === keys.length &&
+    keys.every((key) => key && !key.startsWith('readonly:'))
+  );
+}
+
 /** 按保留策略判断题目是否还需要生成答案。 */
-export function needsSolve(q: QuestionRecord, policy: DraftPolicy): boolean {
-  if (q.type === 'unsupported' || q.issues.length) return false;
+export function needsSolve(
+  q: QuestionRecord,
+  policy: DraftPolicy,
+  unrestricted = false,
+): boolean {
+  if (!canSolveQuestion(q, unrestricted)) return false;
   if (policy === 'overwrite') return true;
   if (isTextEntryType(q.type)) return q.blanks.some((b) => !b.value.trim());
   return q.existing.length === 0;
@@ -106,10 +144,10 @@ export function completeAnswer(
   q: QuestionRecord,
   proposal?: AnswerProposal,
   allowUncertain = false,
+  unrestricted = false,
 ): boolean {
   if (
-    q.issues.length ||
-    q.type === 'unsupported' ||
+    !canWriteQuestion(q, unrestricted) ||
     !proposal ||
     (proposal.needsReview && !allowUncertain)
   )
@@ -123,8 +161,21 @@ export function completeAnswer(
   const ids = proposal.optionIds ?? [];
   return (
     ids.length > 0 &&
+    new Set(ids).size === ids.length &&
     (q.type === 'multiple' || ids.length === 1) &&
     ids.every((id) => q.options.some((o) => o.id === id))
+  );
+}
+/** Submission requires usable evidence, a real binding and a complete answer. */
+export function canSubmitQuestion(
+  q: QuestionRecord,
+  proposal: AnswerProposal | undefined,
+  allowUncertain: boolean,
+  unrestricted: boolean,
+): boolean {
+  return (
+    canSolveQuestion(q, unrestricted) &&
+    completeAnswer(q, proposal, allowUncertain, unrestricted)
   );
 }
 /** 核对填写后重新读取的答案，防止文本写入失败被当成成功。 */

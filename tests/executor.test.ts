@@ -47,14 +47,19 @@ vi.mock('../src/background/platform', async (importOriginal) => ({
   accessPlatform: vi.fn(async (action: () => unknown) => action()),
 }));
 import {
+  acceptQueue,
   startQueue,
   resumeQueue,
   cancelChangedExecution,
   verifyResult,
 } from '../src/background/executor';
-import { ownedTabs } from '../src/background/owned-tabs';
+import { forgetRemovedTab, ownedTabs, queueOpenedTabs } from '../src/background/owned-tabs';
 import { existingAnswersDigest } from '../src/preparation';
 import { beginScan, endScan } from '../src/background/scan-control';
+import { fillPage, liveSnapshot } from '../src/page-actions';
+import { solveBatch } from '../src/provider';
+import { readbackMatches } from '../src/answers';
+import { assertWriteOperation } from '../src/background/write-authorization';
 
 function task(id: string): TaskRecord {
   return {
@@ -98,6 +103,7 @@ function page(id: string): PageSnapshot {
 }
 beforeEach(() => {
   ownedTabs.clear();
+  queueOpenedTabs.clear();
   vi.useFakeTimers();
   mock.pages.clear();
   mock.clicked.clear();
@@ -127,6 +133,7 @@ beforeEach(() => {
         id: Number(new URL(url).searchParams.get('workId')),
       })),
       get: vi.fn(async (id: number) => ({ id, url: task(String(id)).url })),
+      remove: vi.fn(async (id: number) => { forgetRemovedTab(id); }),
     },
   });
   mock.taskFrame.mockImplementation(async (tabId: number) => ({
@@ -263,6 +270,80 @@ async function settled() {
   await Promise.resolve();
 }
 describe('完整队列流程（模拟平台）', () => {
+  it('全局保留时当前页无限制运行仍重新求解、覆盖真实控件、回读并提交一次', async () => {
+    const state = mock.store.state;
+    state.preferences.unrestrictedMode = true;
+    state.recognition.imageStrategy = 'manual';
+    (window as any).happyDOM.setURL(task('1').url);
+    document.body.innerHTML = `
+      <input name="uid" value="1"><div class="workTitle">未交 · 共2题</div>
+      <div class="questionLi" id="question101"><h3 class="mark_name">选出新答案</h3>
+        <label><input type="radio" name="r" value="A" checked>旧答案</label>
+        <label><input type="radio" name="r" value="B" id="new-choice">新答案</label>
+      </div>
+      <div class="TiMu" data="102"><h3 class="Zy_TItle">分别解释两个结果</h3>
+        <div contenteditable="true">旧正文</div>
+      </div>`;
+    const before = (await liveSnapshot())!;
+    const ref = { tabId: 1, frameId: 0, taskKey: before.taskKey, revision: 'first', accountId: 'cx:1', taskKind: 'homework', url: before.url };
+    mock.discoverFrames.mockResolvedValue([ref]);
+    mock.taskFrame.mockImplementation(async () => ({ ref, page: await liveSnapshot() }));
+    state.preparations['1'] = {
+      taskId: '1', accountId: 'cx:1', courseId: '100:200',
+      workflowVersion: TEXT_PROCESSING_VERSION,
+      taskKey: before.taskKey, fingerprint: before.fingerprint,
+      providerRevision: state.providerRevision, policy: 'overwrite',
+      existingDigest: existingAnswersDigest(before), phase: 'ready', snapshot: before,
+      proposals: [
+        { questionId: '101', optionIds: ['q101:o1'], needsReview: false },
+        { questionId: '102', blanks: ['旧正文'], needsReview: false },
+      ],
+    };
+    const fresh = [
+      { questionId: '101', optionIds: ['q101:o2'], explanation: '本轮候选', needsReview: true },
+      { questionId: '102', blanks: ['第一问：2\n第二问：4'], explanation: '本轮候选', needsReview: false },
+    ];
+    const fetchModel = vi.fn(async (_url: string, _request: RequestInit) => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ answers: fresh }) } }],
+    })));
+    vi.stubGlobal('fetch', fetchModel);
+    const originalJob = mock.offscreen.getMockImplementation()!;
+    mock.offscreen.mockImplementation((job, signal) => job.op === 'solve'
+      ? solveBatch(job.provider, job.questions, job.policy, signal)
+      : originalJob(job, signal));
+    const originalFrame = mock.frameCall.getMockImplementation()!;
+    mock.frameCall.mockImplementation(async (target, command) => {
+      if (command.op === 'extract') return liveSnapshot();
+      if (command.op === 'fill') return fillPage(command.binding, command.proposals, command.unrestricted);
+      return originalFrame(target, command);
+    });
+    (chrome as any).runtime = {
+      sendMessage: vi.fn(async (message) => {
+        assertWriteOperation(message.binding, 1, 0, message.action);
+        return { ok: true };
+      }),
+    };
+    acceptQueue(['1'], 'preserve', 'submit', async () => {
+      state.preferences.unrestrictedMode = false;
+    }, {
+      id: 'current', task: state.tasks[0], tabId: 1, frameId: 0,
+      taskKey: before.taskKey, bindingRevision: 'first', at: Date.now(),
+      capabilities: { analyze: true, fill: true, save: true, submit: true },
+    });
+    await settled();
+    expect(state.queue.strategy).toMatchObject({ unrestricted: true, policy: 'overwrite', forceFreshAnswers: true, goal: 'submit' });
+    expect(state.recognition.imageStrategy).toBe('manual');
+    expect(state.draftPolicy).toBe('preserve');
+    expect(mock.offscreen.mock.calls.find(([job]) => job.op === 'restore')?.[0].recognition).toMatchObject({ imageStrategy: 'vision-first', unrestricted: true });
+    expect(fetchModel).toHaveBeenCalledOnce();
+    const payload = JSON.parse(JSON.parse(String(fetchModel.mock.calls[0]![1].body)).messages[1].content);
+    expect(payload).toMatchObject({ policy: 'overwrite', questions: [{ questionId: '101' }, { questionId: '102', blanks: [{ preserve: false, existing: '' }] }] });
+    expect(document.querySelector<HTMLInputElement>('#new-choice')!.checked).toBe(true);
+    expect(document.querySelector('[contenteditable]')!.innerHTML).toBe('第一问：2<br>第二问：4');
+    expect(readbackMatches(state.queue.items[0].draftSnapshot.questions, fresh)).toBe(true);
+    expect(state.queue.items[0].stage).toBe('submitted');
+    expect(mock.clicked.get('1')).toBe(1);
+  });
   it('任务入口转到只读预览时停止本任务，不识别、求解或写入', async () => {
     mock.pages.set('1', {
       ...page('1'),
@@ -364,6 +445,30 @@ describe('完整队列流程（模拟平台）', () => {
       url: task('1').url,
       active: true,
     });
+  });
+  it.each([false, true])('moves to the next task after verification (reuse user tab: %s)', async (reuseUserTab) => {
+    if (reuseUserTab) {
+      const query = chrome.tabs.query as () => Promise<chrome.tabs.Tab[]>;
+      vi.mocked(query).mockResolvedValue([{ id: 1 } as chrome.tabs.Tab]);
+      const original = mock.discoverFrames.getMockImplementation()!;
+      mock.discoverFrames.mockImplementation(async (tabId) =>
+        (await original(tabId)).map((ref: object) => ({ ...ref, taskKind: 'homework' })),
+      );
+    }
+    const replacementAtRemoval: [string, number][] = [];
+    vi.mocked(chrome.tabs.remove).mockImplementation(async (id) => {
+      const queue = mock.store.state.queue;
+      replacementAtRemoval.push([queue.items[0].stage, queue.items[queue.index].tabId]);
+      forgetRemovedTab(Array.isArray(id) ? id[0]! : id);
+    });
+
+    await startQueue(['1', '2'], 'overwrite');
+    await settled();
+
+    expect(mock.store.state.queue.phase).toBe('done');
+    expect(mock.store.state.queue.items.map((item: { stage: string }) => item.stage)).toEqual(['submitted', 'submitted']);
+    expect(vi.mocked(chrome.tabs.remove).mock.calls).toEqual(reuseUserTab ? [] : [[1]]);
+    expect(replacementAtRemoval).toEqual(reuseUserTab ? [] : [['submitted', 2]]);
   });
   it('接管当前已打开任务，复用匹配候选，不另开标签页或再次求解', async () => {
     (chrome.tabs.query as any).mockResolvedValue([

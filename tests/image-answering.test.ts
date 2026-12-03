@@ -4,6 +4,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_PROVIDER, type QuestionRecord } from '../src/domain';
 import { imageMaterials } from '../src/image-materials';
 import { solveBatch } from '../src/provider';
+import { solveAnswerBatches } from '../src/answer-batches';
 
 const textProvider = {
   ...DEFAULT_PROVIDER,
@@ -103,6 +104,26 @@ afterEach(() => {
 });
 
 describe('已有原图与文字共同作答', () => {
+  it('按原图字节拆批，视觉失败时仍处理独立的文字和图像批次', async () => {
+    const first = await question('1', 'stem');
+    const second = await question('2', 'option');
+    const text = { ...first, id: '3', stem: '纯文字', images: [] };
+    first.images![0]!.material!.byteLength = 13_000_000;
+    second.images![0]!.material!.byteLength = 13_000_000;
+    const execute = vi.fn(async (batch: QuestionRecord[]) => {
+      if (batch[0]?.id === '1') throw new Error('第一批视觉请求失败');
+      return JSON.parse(answer(batch)).answers;
+    });
+    const result = await solveAnswerBatches(
+      [first, second, text], { concurrency: 1, batchSize: 5 },
+      new AbortController().signal, execute, () => {}, () => {}, true,
+    );
+    expect(execute.mock.calls.map(([batch]) => batch.map((q) => q.id))).toEqual([
+      ['3'], ['1'], ['2'],
+    ]);
+    expect(result.answers.map((answer) => answer.questionId)).toEqual(['3', '2']);
+    expect(result.error).toBeInstanceOf(Error);
+  });
   it('复用本机题干和选项图片，携带精确对应关系，不把账号或平台地址发给模型', async () => {
     const questions = [
       await question('1', 'stem'),

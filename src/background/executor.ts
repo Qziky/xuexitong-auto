@@ -1,15 +1,16 @@
 import type {
-  AnswerProposal,
   PageSnapshot,
   QueueItem,
   TaskRecord,
   TaskStatus,
+  RunStrategy,
+  PageWorkspace,
 } from '../domain';
 import { TEXT_PROCESSING_VERSION } from '../domain';
-import { completeAnswer, readbackMatches } from '../answers';
-import { accountGuard, canSubmit, createQueue, TERMINAL } from '../queue';
+import { canSubmitQuestion } from '../answers';
+import { accountGuard, canSubmit, createQueue, runStrategy, TERMINAL } from '../queue';
 import { retainLearningForeground } from './learning-foreground';
-import { state, provider, persist, log } from './store';
+import { state, persist, log } from './store';
 import {
   discoverFrames,
   frameCall,
@@ -18,7 +19,6 @@ import {
   taskFrame,
   type FrameRef,
 } from './transport';
-import type { Binding } from '../messages';
 import {
   assertPlatformReady,
   holdPlatform,
@@ -35,7 +35,7 @@ import {
   generateCandidateAnswers,
 } from './preparer';
 import { existingAnswersDigest } from '../preparation';
-import { ownedTabs } from './owned-tabs';
+import { ownedTabs, queueOpenedTabs, retireQueueTab } from './owned-tabs';
 import {
   taskIdentifiers,
   classifyTaskPage,
@@ -57,11 +57,13 @@ import {
 } from './task-writes';
 import { STAGE_LABEL, type ProgressDetail } from '../progress';
 
+/** Capture the run settings before asynchronous startup can yield. */
 export function acceptQueue(
   ids: string[],
   policy: 'preserve' | 'overwrite',
   goal: 'submit' | 'draft',
   beforeStart?: () => Promise<void>,
+  workspace?: PageWorkspace,
 ): { operationId: string } {
   assertPlatformReady();
   if (
@@ -74,23 +76,25 @@ export function acceptQueue(
   )
     throw new Error('已有任务正在执行');
   if (!['submit', 'draft'].includes(goal)) throw new Error('执行目标无效');
+  const strategy = runStrategy(state.recognition, state.preferences.unrestrictedMode, policy, goal);
   createQueue(
-    state.tasks.filter((t) => ids.includes(t.id)),
+    workspace ? [workspace.task] : state.tasks.filter((t) => ids.includes(t.id)),
     state.accountId ?? '',
     policy,
     goal,
+    strategy,
   );
   const id = beginOperation(
     'queue',
-    `${ids.length} 个任务：${goal === 'draft' ? '完成并保存草稿' : '完成并提交'}`,
+    `${ids.length} 个任务：${strategy.goal === 'draft' ? '完成并保存草稿' : '完成并提交'}`,
     ids[0],
-    goal,
+    strategy.goal,
   );
   void Promise.resolve()
     .then(async () => {
       await beforeStart?.();
       if (state.operations[id]?.phase !== 'running') return;
-      await startQueue(ids, policy, goal, id);
+      await startQueue(ids, policy, goal, id, workspace, undefined, strategy, workspace);
     })
     .catch(async (error) => {
       await finishOperation(
@@ -167,6 +171,7 @@ export async function cancelChangedExecution(ref: FrameRef): Promise<void> {
   )
     await pauseQueue(false, '页面或已有答案已变化；已停止识别，继续时重新读取');
 }
+/** Validate tasks and persist the frozen strategy before executing. */
 export async function startQueue(
   ids: string[],
   policy: 'preserve' | 'overwrite',
@@ -174,6 +179,8 @@ export async function startQueue(
   runId?: string,
   pinnedTab?: { tabId: number },
   learningId?: string,
+  strategy = runStrategy(state.recognition, state.preferences.unrestrictedMode, policy, goal),
+  workspace?: PageWorkspace,
 ): Promise<void> {
   assertPlatformReady();
   if (state.queue.phase === 'running' || executing || starting)
@@ -182,12 +189,20 @@ export async function startQueue(
   if (!Array.isArray(ids) || !['preserve', 'overwrite'].includes(policy))
     throw new Error('任务选择无效');
   const queue = createQueue(
-    state.tasks.filter((t) => ids.includes(t.id)),
+    workspace ? [workspace.task] : state.tasks.filter((t) => ids.includes(t.id)),
     state.accountId,
     policy,
     goal,
+    strategy,
   );
   if (pinnedTab) for (const item of queue.items) item.tabId = pinnedTab.tabId;
+  if (workspace) {
+    queue.items[0]!.workspaceBinding = {
+      taskKey: workspace.taskKey,
+      frameId: workspace.frameId,
+      revision: workspace.bindingRevision,
+    };
+  }
   queue.learningId = learningId;
   starting = true;
   startupCancelled = false;
@@ -198,6 +213,8 @@ export async function startQueue(
     if (startupCancelled) throw new Error('任务启动已取消');
     if (queue.accountId !== state.accountId)
       throw new Error('登录账号已变化，请重新选择任务');
+    if (workspace && !state.tasks.some((task) => task.id === workspace.task.id))
+      state.tasks.push(workspace.task);
     state.queue = queue;
     state.queue.runId =
       runId ??
@@ -205,13 +222,13 @@ export async function startQueue(
         'queue',
         `执行 ${queue.items.length} 个任务`,
         queue.items[0]?.taskId,
-        goal,
+        strategy.goal,
       );
     state.queue.items.forEach((item) => {
       item.runId = state.queue.runId;
     });
     log(
-      `开始执行 ${state.queue.items.length} 个任务（${policy === 'preserve' ? '保留已有答案' : '覆盖重新作答'}）`,
+      `开始执行 ${state.queue.items.length} 个任务（${queue.policy === 'preserve' ? '保留已有答案' : '覆盖重新作答'}）`,
     );
     await persist();
     launch();
@@ -388,6 +405,8 @@ function updateTask(
   if (grade !== undefined) task.grade = grade;
   task.note = note;
 }
+/** Reuse a bound tab and stop if a current-page launch lost its frame. */
+/** Reuse a bound or matching user tab, otherwise open a queue-owned tab. */
 async function openTask(
   task: TaskRecord,
   item: QueueItem,
@@ -399,7 +418,7 @@ async function openTask(
   };
   const expected = expectedTaskKey(task);
   const knownTaskKey =
-    item.snapshot?.taskKey ?? state.preparations[task.id]?.snapshot?.taskKey;
+    item.workspaceBinding?.taskKey ?? item.snapshot?.taskKey ?? state.preparations[task.id]?.snapshot?.taskKey;
   if (item.tabId !== undefined) {
     const existing = await chrome.tabs.get(item.tabId).catch(() => undefined);
     if (existing?.url) {
@@ -412,6 +431,7 @@ async function openTask(
         await foreground(item.tabId);
         return item.tabId;
       }
+      if (item.workspaceBinding) throw new Error('当前页绑定已变化，请重新启动');
       await accessPlatform(
         () =>
           chrome.tabs.update(item.tabId!, {
@@ -428,6 +448,8 @@ async function openTask(
       return item.tabId;
     }
   }
+  if (item.workspaceBinding && !item.submitAttempted)
+    throw new Error('当前页已关闭，请重新启动');
   const [active] = await chrome.tabs.query({
     active: true,
     lastFocusedWindow: true,
@@ -441,6 +463,7 @@ async function openTask(
     );
     if (ref) {
       item.tabId = active.id;
+      item.ownedTab = undefined;
       await persist();
       await foreground(active.id);
       return active.id;
@@ -458,10 +481,36 @@ async function openTask(
   item.tabId = tab.id;
   item.ownedTab = true;
   ownedTabs.add(tab.id);
+  queueOpenedTabs.add(tab.id);
   await persist();
   await foreground(tab.id);
   return tab.id;
 }
+
+/** Close earlier terminal task tabs once the next task has a tab of its own. */
+async function retirePreviousTaskTabs(
+  tabId: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const queue = state.queue;
+  const retained = new Set(
+    queue.items.slice(queue.index).map((item) => item.tabId),
+  );
+  retained.add(tabId);
+  retained.add(state.learning.tabId);
+  for (const item of queue.items.slice(0, queue.index)) {
+    if (signal.aborted || queue.phase !== 'running') return;
+    if (
+      item.ownedTab &&
+      item.tabId !== undefined &&
+      TERMINAL.has(item.stage) &&
+      !retained.has(item.tabId) &&
+      queueOpenedTabs.has(item.tabId)
+    )
+      await retireQueueTab(item.tabId);
+  }
+}
+
 function expectedTaskKey(task: TaskRecord): string {
   const course = state.courses.find((c) => c.id === task.courseId);
   const ids = taskIdentifiers(task.url);
@@ -573,12 +622,15 @@ async function runQueue(signal: AbortSignal): Promise<void> {
     await persist();
   }
 }
+/** Prepare, apply, verify and submit under the strategy captured at startup. */
 async function runTask(
   task: TaskRecord,
   item: QueueItem,
   signal: AbortSignal,
 ): Promise<void> {
   item.startedAt ??= Date.now();
+  const strategy: RunStrategy = state.queue.strategy ??
+    runStrategy(state.recognition, false, state.queue.policy, state.queue.goal ?? 'submit');
   state.workflows ??= {};
   // A new queue must also honor a previous ambiguous submission marker.
   item.submitAttempted ||= state.workflows[task.id]?.submitAttempted;
@@ -591,6 +643,7 @@ async function runTask(
   };
   await stage(item, item.submitAttempted ? 'verifying' : 'checking');
   const tabId = await openTask(task, item, signal);
+  await retirePreviousTaskTabs(tabId, signal);
   if (item.submitAttempted) {
     const result = await verifyResult(tabId, task, signal, 12000);
     if (result.status === 'submitted' || result.status === 'complete') {
@@ -616,13 +669,23 @@ async function runTask(
     );
     return;
   }
+  const expectedKey = expectedTaskKey(task);
+  const knownKey =
+    item.workspaceBinding?.taskKey ?? item.snapshot?.taskKey ??
+    state.preparations[task.id]?.snapshot?.taskKey;
   let { ref, page } = await taskFrame(
     tabId,
     task.platformId,
     signal,
-    expectedTaskKey(task),
-    item.snapshot?.taskKey ?? state.preparations[task.id]?.snapshot?.taskKey,
+    expectedKey,
+    knownKey,
+    { unrestricted: strategy.unrestricted, frameId: item.workspaceBinding?.frameId },
   );
+  if (item.workspaceBinding && (
+    ref.frameId !== item.workspaceBinding.frameId ||
+    ref.taskKey !== item.workspaceBinding.taskKey ||
+    (item.workspaceBinding.revision !== undefined && ref.revision !== item.workspaceBinding.revision)
+  )) throw new Error('当前页题目或已有答案已变化，请重新启动');
   state.workflows[task.id]!.tabId = ref.tabId;
   state.workflows[task.id]!.frameId = ref.frameId;
   await guard(tabId);
@@ -638,11 +701,7 @@ async function runTask(
     return;
   }
   if (
-    !matchesTaskFrameKey(
-      page,
-      expectedTaskKey(task),
-      item.snapshot?.taskKey ?? state.preparations[task.id]?.snapshot?.taskKey,
-    ) ||
+    !matchesTaskFrameKey(page, expectedKey, knownKey) ||
     page.accountId !== task.accountId
   )
     throw new Error('页面账号、课程或任务不一致');
@@ -677,16 +736,12 @@ async function runTask(
     return;
   }
   await stage(item, 'extracting');
-  const binding: Binding = {
-    taskKey: page.taskKey,
-    fingerprint: page.fingerprint,
-  };
   const raw = page;
   const providerRevision = state.providerRevision;
-  const cached = await reusablePreparation(
+  const cached = strategy.forceFreshAnswers ? undefined : await reusablePreparation(
     raw,
     task,
-    state.queue.policy,
+    strategy.policy,
     signal,
   );
   if (cached)
@@ -704,12 +759,13 @@ async function runTask(
         }
       : await generateCandidateAnswers(
           raw,
-          state.queue.policy,
+          strategy.policy,
           signal,
           (note, detail) =>
             stage(item, detail?.stage ?? 'solving', note, detail),
           item.runId,
           ref,
+          strategy,
         );
   } finally {
     recognizingFrame = undefined;
@@ -718,6 +774,8 @@ async function runTask(
   item.snapshot = page;
   const { proposals, modelProblem } = candidate;
   item.proposals = proposals;
+  // Future recovery can re-extract the same task after its own draft changes.
+  if (item.workspaceBinding) delete item.workspaceBinding.revision;
   await stage(item, 'filling');
   const filled = await fillBound(
     ref,
@@ -728,11 +786,14 @@ async function runTask(
     providerRevision,
     signal,
     item.runId,
-    task.autoSubmitBestCandidate === true && state.queue.goal === 'submit',
+    strategy.policy,
+    strategy.allowBestCandidate ||
+      (task.autoSubmitBestCandidate === true && strategy.goal === 'submit'),
+    strategy.unrestricted,
   );
   state.workflows[task.id]!.filled = true;
   state.workflows[task.id]!.readbackVerified = filled.verified;
-  if (filled.verified) {
+  if (filled.verified && (!strategy.unrestricted || state.preferences.unrestrictedMode)) {
     const snapshot = structuredClone(page);
     for (const q of snapshot.questions) {
       const current = filled.readback.questions.find((v) => v.id === q.id)!;
@@ -751,7 +812,7 @@ async function runTask(
       fingerprint: page.fingerprint,
       existingDigest: existingAnswersDigest(filled.readback),
       providerRevision,
-      policy: state.queue.policy,
+      policy: strategy.policy,
       phase: 'filled',
       workflowVersion: TEXT_PROCESSING_VERSION,
       decoded: true,
@@ -768,8 +829,24 @@ async function runTask(
     'readback',
     filled.verified ? '填写回读一致' : '填写回读不一致',
   );
-  const complete = !modelProblem && filled.complete;
-  if (!complete || state.queue.goal === 'draft') {
+  const expectedCount = page.expectedQuestionCount ?? task.questionCount;
+  const incompleteCount = strategy.unrestricted && Boolean(expectedCount && expectedCount !== page.questions.length);
+  const complete = !modelProblem && filled.complete && !incompleteCount;
+  const unfinished = strategy.unrestricted
+    ? page.questions.filter((q) =>
+        !canSubmitQuestion(q, proposals.find((a) => a.questionId === q.id), true, true),
+      ).map((q) => q.number)
+    : [];
+  const unfinishedNote = unfinished.length
+    ? `第 ${unfinished.join('、')} 题缺少完整候选、可用材料或可写控件`
+    : '';
+  if (strategy.unrestricted && !filled.verified) {
+    const note = [modelProblem, unfinishedNote, '新答案未通过回读核验，已停止保存和提交'].filter(Boolean).join('；');
+    updateTask(task, 'review', undefined, note);
+    await stage(item, 'review', note);
+    return;
+  }
+  if (!complete || strategy.goal === 'draft') {
     item.draftAttempted = true;
     await stage(item, 'saving');
     let triggered = false;
@@ -791,7 +868,7 @@ async function runTask(
     item.draftVerified = verified;
     const reason = complete
       ? ''
-      : modelProblem ||
+      : modelProblem || (incompleteCount ? '平台题数与已识别题数不符' : undefined) || unfinishedNote ||
         (!filled.verified
           ? '填写回读不一致'
           : page.questions.some((q) => q.issues.length)
@@ -815,6 +892,7 @@ async function runTask(
   await guard(tabId);
   if (signal.aborted) throw new Error('操作已取消');
   item.submitAttempted = true;
+  state.workflows[task.id]!.submitAttempted = true;
   await persist(true);
   await stage(item, 'submitting');
   await submitBound(ref, task, filled.readback, signal, item.runId);

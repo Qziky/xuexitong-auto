@@ -1,11 +1,23 @@
 import type { AnswerProposal, PageSnapshot } from './domain';
 import { isTextEntryType } from './domain';
 import type { Binding, EditorContent } from './messages';
-import { extractPage } from './page-parser';
+import {
+  answerInputId,
+  answerInputs,
+  answerInputWritable,
+  extractPage,
+  questionId,
+  questionRoots,
+} from './page-parser';
 import { rpc } from './messages';
 import { existingAnswersDigest } from './preparation';
-import { editableChoiceElements } from './choice-elements';
+import {
+  choiceKey,
+  choiceWritable,
+  editableChoiceElements,
+} from './choice-elements';
 import { textAnswerContent } from './published-answer';
+import { canWriteQuestion, completeAnswer } from './answers';
 
 export function visible(el: Element | null | undefined): el is HTMLElement {
   if (!(el instanceof HTMLElement)) return false;
@@ -25,18 +37,27 @@ export async function liveSnapshot(): Promise<PageSnapshot | undefined> {
     q.blanks.filter((b) => b.kind === 'ueditor').map((b) => b.id),
   );
   if (ids.length) {
-    const values = await rpc<Record<string, EditorContent>>({
-      target: 'background',
-      kind: 'editor',
-      action: 'read',
-      binding: { taskKey: page.taskKey, fingerprint: page.fingerprint },
-      ids,
-    });
+    const values: Record<string, EditorContent> = {};
+    for (let start = 0; start < ids.length; start += 100)
+      Object.assign(
+        values,
+        await rpc<Record<string, EditorContent>>({
+          target: 'background',
+          kind: 'editor',
+          action: 'read',
+          binding: { taskKey: page.taskKey, fingerprint: page.fingerprint },
+          ids: ids.slice(start, start + 100),
+        }),
+      );
     page.questions.forEach((q) => {
       q.blanks.forEach((b) => {
         if (b.kind !== 'ueditor') return;
         const content = values[b.id];
-        if (!content || typeof content.html !== 'string' || typeof content.text !== 'string')
+        if (
+          !content ||
+          typeof content.html !== 'string' ||
+          typeof content.text !== 'string'
+        )
           throw new Error('无法读取编辑器正文，请重新加载扩展和课程页');
         if (q.type === 'text') {
           const template = document.createElement('template');
@@ -74,17 +95,12 @@ export function assertBinding(
   )
     throw new Error('已有答案已变化，请重新核对');
 }
-function rootFor(page: PageSnapshot, id: string): Element | undefined {
-  return [
-    ...document.querySelectorAll(
-      page.adapter === 'modern' ? '.questionLi' : '.TiMu',
-    ),
-  ].find(
-    (root) =>
-      root.id === `question${id}` ||
-      root.querySelector('[qid]')?.getAttribute('qid') === id ||
-      root.querySelector(`[name="answertype${id}"]`),
+/** Resolve a question only while its platform identity remains unique. */
+function rootFor(id: string): Element | undefined {
+  const roots = questionRoots(document).filter(
+    (root) => questionId(root) === id,
   );
+  if (roots.length === 1) return roots[0];
 }
 export async function authorizeWrite(
   binding: Binding | undefined,
@@ -97,12 +113,14 @@ export async function authorizeWrite(
 export async function fillPage(
   binding: Binding,
   proposals: AnswerProposal[],
+  unrestricted = false,
 ): Promise<PageSnapshot> {
   const page = await liveSnapshot();
   assertBinding(page, binding);
   for (const proposal of proposals) {
     // Page identity is checked between editor writes as well as at entry/exit.
-    assertBinding(await liveSnapshot(), {
+    const current = extractPage(document, location.href, document.cookie);
+    assertBinding(current, {
       ...binding,
       existingDigest: undefined,
     });
@@ -115,9 +133,16 @@ export async function fillPage(
     const structuralIssues = q?.issues.filter(
       (issue) => issue !== '题目文字识别需检查（图片待识别）',
     );
-    if (!q || q.type === 'unsupported' || structuralIssues?.length)
+    if (
+      !q ||
+      !canWriteQuestion(
+        { ...q, issues: structuralIssues ?? [] },
+        unrestricted,
+      ) ||
+      (unrestricted && !completeAnswer(q, proposal, true, true))
+    )
       throw new Error('填写目标无法确认');
-    const root = rootFor(page, q.id);
+    const root = rootFor(q.id);
     if (!root) throw new Error('题目节点已变化');
     if (isTextEntryType(q.type)) {
       if (
@@ -129,6 +154,7 @@ export async function fillPage(
       )
         throw new Error('文本答案数量或内容无效');
       const editorValues: { id: string; value: string }[] = [];
+      const inputs = answerInputs(root);
       for (let i = 0; i < q.blanks.length; i++) {
         const b = q.blanks[i]!;
         const value = proposal.blanks[i]!;
@@ -138,7 +164,33 @@ export async function fillPage(
           editorValues.push({ id: b.id, value });
           continue;
         }
-        const input = document.getElementById(b.id);
+        const matches = inputs.filter(
+          (node) => answerInputId(node, inputs) === b.id,
+        );
+        const input = matches.length === 1 ? matches[0] : undefined;
+        if (b.kind === 'contenteditable') {
+          if (
+            !input ||
+            !answerInputWritable(input) ||
+            getComputedStyle(input).display === 'none'
+          )
+            throw new Error('正文位置不可编辑，请重新识别');
+          input.replaceChildren(
+            ...value
+              .split(/\r?\n/)
+              .flatMap((line, index) =>
+                index
+                  ? [
+                      document.createElement('br'),
+                      document.createTextNode(line),
+                    ]
+                  : [document.createTextNode(line)],
+              ),
+          );
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          continue;
+        }
         if (
           !(
             input instanceof HTMLInputElement ||
@@ -147,7 +199,7 @@ export async function fillPage(
           !root.contains(input) ||
           input.disabled ||
           input.readOnly ||
-          input.hidden ||
+          !answerInputWritable(input, false) ||
           getComputedStyle(input).display === 'none'
         )
           throw new Error('文本位置不可编辑或是隐藏同步字段，请重新识别编辑器');
@@ -162,13 +214,13 @@ export async function fillPage(
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      if (editorValues.length)
+      for (let start = 0; start < editorValues.length; start += 100)
         await rpc({
           target: 'background',
           kind: 'editor',
           action: 'write',
           binding,
-          values: editorValues,
+          values: editorValues.slice(start, start + 100),
         });
     } else {
       const ids = proposal.optionIds ?? [];
@@ -179,7 +231,14 @@ export async function fillPage(
       )
         throw new Error('选项答案无效');
       const choices = editableChoiceElements(root);
-      if (choices.length !== q.options.length)
+      if (
+        choices.length !== q.options.length ||
+        choices.some(
+          (choice, index) =>
+            choiceKey(choice) !== q.options[index]?.key ||
+            !choiceWritable(choice),
+        )
+      )
         throw new Error('选项节点已变化，请重新提取');
       if (q.type === 'multiple') {
         for (const option of q.options) {
@@ -238,7 +297,9 @@ export function confirmVisible(
   )
     throw new Error('确认框所属任务已变化');
   // Only known submission dialogs. Never accept unrelated site prompts.
-  const legacy = [...document.querySelectorAll('#workpop, #confirmSubWin')].find(visible);
+  const legacy = [
+    ...document.querySelectorAll('#workpop, #confirmSubWin'),
+  ].find(visible);
   const modern = [
     ...document.querySelectorAll(
       '.layui-layer, .popDiv, .popWindow, .confirmBox, [role="dialog"]',

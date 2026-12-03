@@ -74,6 +74,11 @@ function setup(budget = 64) {
 }
 
 describe('识别结果与原图缓存的一致性', () => {
+  it('无限制识别结果不供普通模式复用，即使题目没有原来的拦截项', async () => {
+    const { page, store } = setup();
+    await expect(reusableQuestionIds(page, undefined, store)).resolves.toEqual(new Set(['q1']));
+    await expect(reusableQuestionIds({ ...page, unrestricted: true }, undefined, store)).resolves.toEqual(new Set());
+  });
   it('原图到期后失效的是对应图片题，纯文字题继续复用', async () => {
     const { store, page, addImage, advance } = setup();
     await addImage('q2', 2);

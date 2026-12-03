@@ -4,6 +4,8 @@ import type {
   QueueItem,
   DraftPolicy,
   TaskRecord,
+  RunStrategy,
+  RecognitionSettings,
 } from './domain';
 
 export const TERMINAL = new Set([
@@ -13,11 +15,47 @@ export const TERMINAL = new Set([
   'failed',
   'skipped',
 ]);
+/** Resolve all overrides once, without changing the saved preferences. */
+export function runStrategy(
+  recognition: RecognitionSettings,
+  unrestricted: boolean,
+  policy: DraftPolicy,
+  goal: 'submit' | 'draft',
+): RunStrategy {
+  return {
+    unrestricted,
+    policy: unrestricted ? 'overwrite' : policy,
+    forceFreshAnswers: unrestricted,
+    allowBestCandidate: unrestricted,
+    goal: unrestricted ? 'submit' : goal,
+    recognition: {
+      ...recognition,
+      unrestricted,
+      ...(unrestricted && {
+        strategy:
+          recognition.strategy === 'ocr-only'
+            ? 'ocr-first'
+            : recognition.strategy === 'vision-only'
+              ? 'vision-first'
+              : recognition.strategy,
+        imageStrategy:
+          recognition.imageStrategy === 'ocr-only'
+            ? 'ocr-first'
+            : recognition.imageStrategy === 'vision-only' ||
+                recognition.imageStrategy === 'manual'
+              ? 'vision-first'
+              : recognition.imageStrategy,
+      }),
+    },
+  };
+}
+/** Build a queue from the tasks already validated against the current account. */
 export function createQueue(
   tasks: TaskRecord[],
   accountId: string,
   policy: DraftPolicy,
   goal: 'submit' | 'draft' = 'submit',
+  strategy?: RunStrategy,
 ): ExecutionQueue {
   const selected = tasks.filter(
     (t) =>
@@ -32,8 +70,9 @@ export function createQueue(
   return {
     id: crypto.randomUUID(),
     accountId,
-    policy,
-    goal,
+    policy: strategy?.policy ?? policy,
+    goal: strategy?.goal ?? goal,
+    strategy,
     phase: 'running',
     items: selected.map((t) => ({ taskId: t.id, stage: 'waiting' })),
     index: 0,

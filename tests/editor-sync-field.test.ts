@@ -25,7 +25,7 @@ function question(id: string, multiple = false): string {
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); delete (window as any).UE; });
 
 describe('简答题 UEditor 隐藏同步字段', () => {
-  it.each([false, true])('通过实际 editorBridge 保留及填写多行正文并按框回读（多框题=%s）', async (multiple) => {
+  it.each([[false, 'preserve'], [true, 'preserve'], [true, 'overwrite']] as const)('通过实际 editorBridge 填写多行正文并按框回读（多框题=%s，策略=%s）', async (multiple, policy) => {
     document.body.innerHTML = '<input name="uid" value="1"><div class="workTitle">示例 未交</div>' + question('101', multiple) + question('102');
     (window as any).happyDOM.setURL(url);
     const before = extractPage(document, url)!;
@@ -70,15 +70,15 @@ describe('简答题 UEditor 隐藏同步字段', () => {
       questionId: q.id,
       blanks: q.blanks.map((b) => `合成结果 ${b.id} < 200\n第二行\n\n第四行`),
       explanation: '', needsReview: false,
-    }, 'preserve'));
-    const after = await fillPage({ taskKey: before.taskKey, fingerprint: before.fingerprint }, proposals);
+    }, policy));
+    const after = await fillPage({ taskKey: before.taskKey, fingerprint: before.fingerprint }, proposals, policy === 'overwrite');
     for (const editorId of editorIds) {
       const field = document.getElementById(editorId) as HTMLTextAreaElement;
       const body = field.parentElement!.querySelector('iframe')!.contentDocument!.body;
-      const expected = editorId === editorIds[0]
+      const expected = editorId === editorIds[0] && policy === 'preserve'
         ? preserved : `合成结果 ${editorId} < 200\n第二行\n\n第四行`;
       expect(body.textContent).toBe(expected.replace(/\n/g, ''));
-      if (editorId === editorIds[0]) {
+      if (editorId === editorIds[0] && policy === 'preserve') {
         expect(instances[field.id].setContent).not.toHaveBeenCalled();
         expect(field.value).toBe('旧的隐藏值');
       } else {
@@ -94,6 +94,21 @@ describe('简答题 UEditor 隐藏同步字段', () => {
       serverDocument.getElementById(editorId)!.textContent = instances[editorId].getContent();
     const server = extractPage(serverDocument, url)!;
     expect(serverDraftMatches(after, server)).toBe(true);
+  });
+  it('超过 100 个编辑器时分批回读，最后一题仍有可见正文', async () => {
+    document.body.innerHTML = Array.from({ length: 101 }, (_, index) => `
+      <div class="questionLi" id="question${index + 101}" typename="简答题">
+        <h3 class="mark_name">合成题</h3><textarea id="answerEditor${index + 101}"></textarea>
+      </div>`).join('');
+    (window as any).happyDOM.setURL(url);
+    const sendMessage = vi.fn(async ({ ids }: { ids: string[] }) => ({
+      ok: true,
+      value: Object.fromEntries(ids.map((id) => [id, { text: id, html: `<p>${id}</p><p>第二行</p>` }])),
+    }));
+    vi.stubGlobal('chrome', { runtime: { sendMessage } });
+    const readback = (await liveSnapshot())!;
+    expect(sendMessage.mock.calls.map(([message]) => message.ids.length)).toEqual([100, 1]);
+    expect(readback.questions[100]!.blanks[0]!.value).toBe('answerEditor201\n第二行');
   });
 
   it('离线服务端草稿按初始化声明识别编辑器，并解码 HTML 内容', () => {

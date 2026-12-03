@@ -11,7 +11,7 @@ import {
 } from './operations';
 import { cancelScanAndWait } from './scan-control';
 import { cancelWorkflowAndWait, manualRunning } from './workflows';
-import { ownedTabs } from './owned-tabs';
+import { ownedTabs, queueOpenedTabs, retireQueueTab } from './owned-tabs';
 import {
   releaseLearningForeground,
   retainLearningForeground,
@@ -37,6 +37,7 @@ import {
 } from './executor';
 import { PlatformAccessError } from '../platform-access';
 import { mergeTaskRecords } from '../scan-cache';
+import { runStrategy } from '../queue';
 import {
   discoverNextChapter,
   revalidateLearningDirectory,
@@ -150,6 +151,23 @@ async function focusLearningTab(
   await retainLearningForeground(queue.id, tabId);
   guard(queue, signal);
 }
+/** Bind and focus the replacement before retiring the old learning tab. */
+async function adoptLearningTab(
+  queue: LearningQueue,
+  tabId: number,
+  opened: boolean,
+  signal: AbortSignal,
+): Promise<void> {
+  const previous = queue.tabId;
+  if (opened) queueOpenedTabs.add(tabId);
+  queue.tabId = tabId;
+  ownedTabs.add(tabId);
+  await focusLearningTab(queue, tabId, signal);
+  if (previous !== undefined && previous !== tabId)
+    await retireQueueTab(previous);
+}
+
+/** Reuse the current learning tab or create one when it is unavailable. */
 async function ensureTab(
   queue: LearningQueue,
   url: string,
@@ -204,11 +222,9 @@ async function ensureTab(
     },
   );
   if (tab?.id === undefined) throw new Error('无法打开前台学习页');
-  queue.tabId = tab.id;
   queue.frameId = undefined;
   queue.documentId = undefined;
-  ownedTabs.add(tab.id);
-  await focusLearningTab(queue, tab.id, signal);
+  await adoptLearningTab(queue, tab.id, old?.id === undefined, signal);
   reloadAfterResume = false;
   await persist(true);
   // tabs.update resolves before navigation commits. The old directory can
@@ -737,6 +753,7 @@ async function startResource(
   );
   await persist(true);
 }
+/** Advance discovery and execution after the current item's checks finish. */
 async function process(
   queue: LearningQueue,
   signal: AbortSignal,
@@ -753,10 +770,7 @@ async function process(
           guard,
           ensureTab,
           readCards,
-          adoptTab: (id) => {
-            queue.tabId = id;
-            ownedTabs.add(id);
-          },
+          adoptTab: (id, opened) => adoptLearningTab(queue, id, opened, signal),
         },
       );
     guard(queue, signal);
@@ -856,11 +870,7 @@ async function process(
       }
       try {
         await discoverNextChapter(queue, signal, {
-          adoptTab: async (id) => {
-            queue.tabId = id;
-            ownedTabs.add(id);
-            await focusLearningTab(queue, id, signal);
-          },
+          adoptTab: (id, opened) => adoptLearningTab(queue, id, opened, signal),
           activateTab: (id) => focusLearningTab(queue, id, signal),
           guard,
           ensureTab,
@@ -961,6 +971,16 @@ async function process(
       item.completionVerificationAttempted = true;
     }
     if (['done', 'draft', 'review', 'failed'].includes(item.phase)) {
+      // A chapter quiz can open its own tab. Keep it through both the child
+      // queue's submission check and the parent queue's task-point check.
+      if (state.queue.learningId === queue.id && state.queue.phase === 'done')
+        for (const child of state.queue.items)
+          if (
+            child.ownedTab &&
+            child.tabId !== undefined &&
+            child.tabId !== queue.tabId
+          )
+            await retireQueueTab(child.tabId);
       queue.index++;
       continue;
     }
@@ -1005,6 +1025,7 @@ async function process(
           undefined,
           { tabId: queue.tabId! },
           queue.id,
+          queue.strategy ?? runStrategy(state.recognition, false, queue.policy, queue.goal),
         );
         return;
       }
@@ -1072,6 +1093,7 @@ async function process(
           undefined,
           undefined,
           queue.id,
+          queue.strategy ?? runStrategy(state.recognition, false, queue.policy, queue.goal),
         );
         return;
       }
@@ -1235,6 +1257,7 @@ export function continueLearning(): void {
 export async function awaitLearningIdle(): Promise<void> {
   await runner;
 }
+/** Freeze answer and recognition settings for all later child executions. */
 export function startLearning(
   courseIds: string[],
   range: LearningQueue['range'],
@@ -1275,7 +1298,8 @@ export function startLearning(
     (!types.length || types.some((t) => !LEARNING_TYPES.includes(t)))
   )
     throw new Error('学习任务类型无效');
-  const runId = beginOperation('learning', '自动学习', undefined, goal);
+  const strategy = runStrategy(state.recognition, state.preferences.unrestrictedMode, policy, goal);
+  const runId = beginOperation('learning', '自动学习', undefined, strategy.goal);
   reloadAfterResume = directoryAfterResume = false;
   state.learning = {
     id: crypto.randomUUID(),
@@ -1285,8 +1309,9 @@ export function startLearning(
     range,
     selectedTypes: types ?? [...LEARNING_TYPES],
     cursor: { course: 0, chapter: 0 },
-    goal,
-    policy,
+    goal: strategy.goal,
+    policy: strategy.policy,
+    strategy,
     items: [],
     index: 0,
     discovered: false,
@@ -1744,6 +1769,7 @@ export function observeLearningQuestion(ref: FrameRef): void {
     type: 'quiz',
     title: '播放中题目：' + ref.taskSummary.title,
     status: 'pending',
+    questionCount: ref.taskSummary.questionCount,
     platformId: work,
     url: ref.url,
     listed: false,

@@ -7,11 +7,11 @@ import type {
 } from '../domain';
 import { taskCapabilities } from '../page-workspace';
 import { answerImages } from '../image-content';
-import { completeAnswer, existingProposal } from '../answers';
+import { canSolveQuestion, completeAnswer, existingProposal } from '../answers';
 /** 按实际回读的网页答案计数，避免把候选答案或已填子集当成整份完成。 */
 function incompleteQuestions(record?: TaskPreparation): number {
   return record?.snapshot?.questions.filter(
-    (question) => !completeAnswer(question, existingProposal(question), true),
+    (question) => !completeAnswer(question, existingProposal(question), true, record.snapshot?.unrestricted),
   ).length ?? 0;
 }
 /** 只有真实答案全部完整且回读通过时，才进入保存或提交步骤。 */
@@ -74,6 +74,7 @@ export function Workspace({
     bound?.capabilities ?? taskCapabilities(task);
   const step = workspaceStep(state, task.id),
     readonly = !capability.fill;
+  const unrestricted = !readonly && state.preferences.unrestrictedMode;
   const busy = Object.values(state.operations).some(
     (r) =>
       r.phase === 'running' &&
@@ -84,7 +85,11 @@ export function Workspace({
   );
   const questions = record?.snapshot?.questions ?? [],
     count = questions.length || task.questionCount || 0;
-  const textReview = questions.filter((q) => q.issues.length).length;
+  const textReview = questions.filter((q) => !canSolveQuestion(q, record?.snapshot?.unrestricted)).length;
+  const visionHasKey = state.recognition.visionService === 'independent'
+    ? state.visionProvider.hasKey : state.provider.hasKey;
+  const canGenerate = questions.some((q) => answerImages(q).length)
+    ? state.provider.hasKey || visionHasKey : state.provider.hasKey;
   const answerReview = (record?.proposals ?? []).filter(
     (p) => p.needsReview,
   ).length;
@@ -161,7 +166,9 @@ export function Workspace({
               ][current]
             : referenceDone
               ? '可查看我的答案、模型参考和平台公布答案，也可以导出 TXT。'
-              : notices[current]}
+              : unrestricted && !finished
+                ? '开始后自动识别、覆盖已有答案并提交。'
+                : notices[current]}
         </p>
         {(record?.phase === 'error' ||
           record?.phase === 'cancelled' ||
@@ -169,7 +176,16 @@ export function Workspace({
           (workflow?.phase === 'review' && !record?.snapshot)) && (
           <p className="warning">{workflow?.note ?? record?.note}</p>
         )}
-        {step === 0 && (
+        {unrestricted && !finished && !workflow?.submitAttempted && (
+          <button
+            className="primary main-action"
+            disabled={busy || !count || !capability.submit}
+            onClick={() => onComplete('submit')}
+          >
+            覆盖并提交本任务
+          </button>
+        )}
+        {!unrestricted && step === 0 && (
           <button
             className="primary main-action"
             disabled={busy || !count}
@@ -178,7 +194,7 @@ export function Workspace({
             {record?.decoded ? '重新识别文字' : '识别文字'}
           </button>
         )}
-        {step === 1 &&
+        {!unrestricted && step === 1 &&
           !referenceDone &&
           (textReview ? (
             <>
@@ -191,7 +207,7 @@ export function Workspace({
               </button>
               <button
                 className="quiet"
-                disabled={busy || !state.provider.hasKey}
+                disabled={busy || !canGenerate}
                 onClick={() => onAction('solve')}
               >
                 生成已确认题目的参考
@@ -202,13 +218,13 @@ export function Workspace({
               className="primary main-action"
               disabled={busy}
               onClick={() =>
-                state.provider.hasKey ? onAction('solve') : onSettings()
+                canGenerate ? onAction('solve') : onSettings()
               }
             >
-              {state.provider.hasKey ? '生成参考答案' : '配置答题模型'}
+              {canGenerate ? '生成参考答案' : '配置答题模型'}
             </button>
           ))}
-        {step === 2 && !readonly && (
+        {!unrestricted && step === 2 && !readonly && (
           <>
             <button
               className="primary main-action"
@@ -227,7 +243,7 @@ export function Workspace({
             )}
           </>
         )}
-        {step === 3 && !readonly && !finished && !workflow?.submitAttempted && (
+        {!unrestricted && step === 3 && !readonly && !finished && !workflow?.submitAttempted && (
           <div className="final-actions">
             <button
               className="primary"
@@ -298,7 +314,7 @@ export function Workspace({
           导出 TXT
         </button>
       </div>
-      {!readonly && (
+      {!readonly && !unrestricted && (
         <details className="one-click">
           <summary>一键处理</summary>
           <p>按顺序识别、生成参考、填写并核验结果。</p>

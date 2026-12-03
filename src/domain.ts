@@ -1,5 +1,5 @@
-export const TEXT_PROCESSING_VERSION = 14;
-export const PAGE_TEXT_PROCESSING_VERSION = 19;
+export const TEXT_PROCESSING_VERSION = 15;
+export const PAGE_TEXT_PROCESSING_VERSION = 20;
 export type TaskType = 'video' | 'quiz' | 'homework';
 export type TaskStatus =
   'pending' | 'submitted' | 'complete' | 'unknown' | 'review' | 'expired';
@@ -10,6 +10,15 @@ export function isTextEntryType(type: QuestionType): boolean {
   return type === 'blank' || type === 'text';
 }
 export type DraftPolicy = 'preserve' | 'overwrite';
+/** Immutable settings captured when an execution or learning queue starts. */
+export interface RunStrategy {
+  readonly unrestricted: boolean;
+  readonly policy: DraftPolicy;
+  readonly forceFreshAnswers: boolean;
+  readonly allowBestCandidate: boolean;
+  readonly goal: 'submit' | 'draft';
+  readonly recognition: Readonly<RecognitionSettings>;
+}
 export type QueuePhase = 'idle' | 'running' | 'paused' | 'stopped' | 'done';
 export type ItemStage =
   | 'waiting'
@@ -41,6 +50,8 @@ export type PublicProvider = Omit<ProviderConfig, 'apiKey'> & {
   hasKey: boolean;
 };
 export interface RecognitionSettings {
+  /** Run-local evidence rules. Never saved as a recognition preference. */
+  unrestricted?: boolean;
   strategy: 'ocr-only' | 'vision-only' | 'ocr-first' | 'vision-first';
   imageStrategy?: RecognitionSettings['strategy'] | 'manual';
   validateOcr: boolean;
@@ -228,6 +239,7 @@ export interface LearningItem {
   platformComplete?: boolean;
 }
 export interface LearningQueue {
+  strategy?: RunStrategy;
   lastAdvancedAt?: number;
   id: string;
   phase: QueuePhase;
@@ -289,6 +301,7 @@ export interface TextPart {
   obfuscated?: boolean;
 }
 export interface OptionRecord {
+  binding?: string;
   id: string;
   key: string;
   label: string;
@@ -297,10 +310,11 @@ export interface OptionRecord {
 }
 export interface BlankRecord {
   id: string;
-  kind: 'input' | 'textarea' | 'ueditor';
+  kind: 'input' | 'textarea' | 'ueditor' | 'contenteditable';
   value: string;
 }
 export interface QuestionRecord {
+  blockers?: { material?: boolean; binding?: boolean };
   id: string;
   number: number;
   type: QuestionType;
@@ -321,6 +335,8 @@ export interface QuestionRecord {
   };
 }
 export interface PageSnapshot {
+  unrestricted?: boolean;
+  expectedQuestionCount?: number;
   adapter: 'legacy' | 'modern';
   taskKey: string;
   fingerprint: string;
@@ -344,6 +360,7 @@ export interface AnswerProposal {
   source?: 'model' | 'own' | 'platform';
 }
 export interface QueueItem {
+  workspaceBinding?: { taskKey: string; frameId: number; revision?: string };
   taskId: string;
   stage: ItemStage;
   note?: string;
@@ -398,6 +415,7 @@ export interface ConfirmedQuestionText {
   options?: Record<string, string>;
 }
 export interface ExecutionQueue {
+  strategy?: RunStrategy;
   id: string;
   phase: QueuePhase;
   accountId: string;
@@ -576,6 +594,7 @@ export interface AppState {
   logStorageError?: string;
   reminders: Record<string, number>;
   preferences: {
+    unrestrictedMode: boolean;
     autoScan: boolean;
     notifications: boolean;
     developerMode?: boolean;
@@ -649,6 +668,6 @@ export function initialState(): AppState {
     operations: {},
     workflows: {},
     reminders: {},
-    preferences: { autoScan: true, notifications: true, developerMode: false },
+    preferences: { autoScan: true, notifications: true, developerMode: false, unrestrictedMode: false },
   };
 }

@@ -18,7 +18,7 @@ import { accessPlatform } from './platform';
 import { chapterCardEntry, closeChapterTabs } from './chapter-access';
 import { sameCardPage, cardBelongsToCourse } from './learning-card-reader';
 export interface DiscoveryIO {
-  adoptTab?(tabId: number): void | Promise<void>;
+  adoptTab?(tabId: number, opened: boolean): void | Promise<void>;
   activateTab?(tabId: number): Promise<void>;
   guard(queue: LearningQueue, signal: AbortSignal): void;
   ensureTab(
@@ -87,6 +87,7 @@ async function chapterCardMenu(
   throw new Error('卡片导航未更新到目标章节，请打开检查');
 }
 /** Resuming never trusts a persisted directory or old resource frame. */
+/** Reopen the saved chapter from its live directory and confirm its card. */
 export async function revalidateLearningDirectory(
   queue: LearningQueue,
   item: LearningItem,
@@ -161,7 +162,10 @@ export async function revalidateLearningDirectory(
         foregroundTarget: io.activateTab,
       },
     );
-    await io.adoptTab?.(opened.tabId);
+    await io.adoptTab?.(
+      opened.tabId,
+      opened.openedTabIds.includes(opened.tabId),
+    );
     queue.tabId = opened.tabId;
     await io.activateTab?.(opened.tabId);
     const navigation = await chapterCardMenu(
@@ -358,7 +362,10 @@ export async function discoverNextChapter(
           foregroundTarget: io.activateTab,
         },
       );
-      await io.adoptTab?.(opened.tabId);
+      await io.adoptTab?.(
+        opened.tabId,
+        opened.openedTabIds.includes(opened.tabId),
+      );
       try {
         await discoverAccountFrames(opened.tabId, queue.accountId, signal);
         let cardMenu = await chapterCardMenu(opened.tabId, chapter.id, signal);
@@ -497,7 +504,7 @@ export async function discoverNextChapter(
           for (const item of items) {
             item.chapterTitle = chapter.title;
             item.card = { id: card.id, title: card.title, url };
-            if (queue.goal === 'submit' && item.task?.type === 'quiz')
+            if (!queue.strategy?.unrestricted && queue.goal === 'submit' && item.task?.type === 'quiz')
               item.task.autoSubmitBestCandidate = true;
             if (
               (item.type === 'unknown' ||
