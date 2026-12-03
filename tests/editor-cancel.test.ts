@@ -16,7 +16,7 @@ describe('UEditor 等待期间的取消保护', () => {
         3,
         { taskKey: '1:2:work:3', fingerprint: 'fp' },
         'write',
-        [{ id: 'answerEditor1', value: 'for' }],
+        [{ id: 'answerEditor1', questionId: '1', value: 'for' }],
       ),
     ).rejects.toThrow(/取消/);
     expect(executeScript).toHaveBeenCalledTimes(1);

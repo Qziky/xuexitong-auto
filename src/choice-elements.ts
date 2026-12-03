@@ -9,38 +9,57 @@ const NATIVE = 'input[type="radio"], input[type="checkbox"]';
 const ARIA = '[role="radio"], [role="checkbox"]';
 const GROUP = '[role="radiogroup"], [role="group"]';
 
+/** Index native radio group membership once per page to detect cross-question controls. */
+export function radioGroups(doc: Document) {
+  const groups = new Map<HTMLFormElement | null, Map<string, HTMLInputElement[]>>();
+  for (const input of doc.querySelectorAll<HTMLInputElement>('input[type="radio"]')) {
+    const names = groups.get(input.form) ?? new Map<string, HTMLInputElement[]>();
+    const group = names.get(input.name) ?? [];
+    group.push(input);
+    names.set(input.name, group);
+    groups.set(input.form, names);
+  }
+  return groups;
+}
+
 /** Prefer platform handlers, then accept one unambiguous native or ARIA group. */
-export function editableChoiceElements(root: Element): HTMLElement[] {
+export function editableChoiceElements(
+  root: Element,
+  owns = (node: Element) => root.contains(node),
+  groups?: ReturnType<typeof radioGroups>,
+): HTMLElement[] {
   const platform = [
     ...root.querySelectorAll<HTMLElement>(CHOICE_CONTROL_SELECTOR),
-  ].filter((node) => node.querySelector(CHOICE_LABEL_SELECTOR));
-  if (platform.length) return platform;
-  const native = [...root.querySelectorAll<HTMLInputElement>(NATIVE)];
+  ].filter((node) => owns(node) && (
+    node.matches('[onclick*="addChoice"],[onclick*="addMultipleChoice"]') || node.querySelector(CHOICE_LABEL_SELECTOR)
+  ));
+  const native = [...root.querySelectorAll<HTMLInputElement>(NATIVE)].filter(owns);
+  const aria = [...root.querySelectorAll<HTMLElement>(ARIA)].filter(owns);
+  if (platform.length) {
+    const hasExtraControls = [...native, ...aria].some((node) =>
+      !platform.some((option) => option.contains(node)),
+    );
+    if (hasExtraControls || platform.some((node) => !node.querySelector(CHOICE_LABEL_SELECTOR)))
+      return [];
+    return platform;
+  }
   if (native.length) {
     const first = native[0]!;
-    const peers = [
-      ...root.ownerDocument.querySelectorAll<HTMLInputElement>(NATIVE),
-    ].filter(
-      (input) =>
-        input.type === 'radio' &&
-        input.form === first.form &&
-        input.name === first.name,
-    );
     return native.every(
-      (input) => input.type === first.type && input.form === first.form,
+      (input) => input.type === first.type && input.form === first.form &&
+        (first.type === 'checkbox' || input.name === first.name),
     ) &&
+      aria.every((node) => native.includes(node as HTMLInputElement)) &&
       (first.type === 'checkbox' ||
         (Boolean(first.name) &&
-          peers.length === native.length &&
-          peers.every((input) => root.contains(input))))
+          (groups ?? radioGroups(root.ownerDocument)).get(first.form)?.get(first.name)?.length === native.length))
       ? native
       : [];
   }
-  const aria = [...root.querySelectorAll<HTMLElement>(ARIA)];
   const first = aria[0];
   const group = first?.closest(GROUP);
   return group &&
-    root.contains(group) &&
+    owns(group) &&
     aria.every(
       (option) =>
         option.closest(GROUP) === group &&
@@ -60,10 +79,10 @@ export function choiceKey(node: HTMLElement): string {
 }
 
 /** Locate the label element without resolving labels outside this question. */
-export function choiceText(node: HTMLElement, root: Element): Element {
+export function choiceText(node: HTMLElement, root: Element, owns = (node: Element) => root.contains(node)): Element {
   if (node.matches(NATIVE)) {
     const labels = [...((node as HTMLInputElement).labels ?? [])].filter(
-      (label) => root.contains(label),
+      owns,
     );
     return labels.length === 1 ? labels[0]! : node;
   }

@@ -23,6 +23,7 @@ import {
   choiceKey,
   choiceText,
   choiceWritable,
+  radioGroups,
 } from './choice-elements';
 import {
   readPublishedAnswer,
@@ -31,6 +32,7 @@ import {
   textAnswerContent,
 } from './published-answer';
 import { blankMarkers } from './recognition-settings';
+import { questionAdapter, questionLayout, questionNodes, type QuestionLayout, type QuestionRoot } from './question-layout';
 
 /** Normalize text from elements or inert template fragments. */
 export function textOf(node: Node | null | undefined): string {
@@ -84,37 +86,6 @@ export function taskKeyFromUrl(url: string, doc?: Document): string {
   const { course, clazz, work } = taskIdentifiers(url, doc);
   return work ? `${course}:${clazz}:work:${work}` : '';
 }
-const QUESTION_ROOT = '.questionLi,.TiMu';
-
-/** Collect both platform adapters in document order, ignoring nested copies. */
-export function questionRoots(doc: Document): Element[] {
-  return [...doc.querySelectorAll(QUESTION_ROOT)]
-    .filter((root) => !root.parentElement?.closest(QUESTION_ROOT));
-}
-
-/** Use the same platform identity for discovery, parsing and later writes. */
-export function questionId(el: Element): string {
-  return el.getAttribute('id')?.match(/^(?:question)?(\d+)$/)?.[1] ||
-    el.querySelector('[qid]')?.getAttribute('qid') ||
-    el.querySelector('[name^="answertype"]')?.getAttribute('name')?.replace('answertype', '') ||
-    el.getAttribute('data') || '';
-}
-
-/** 分离正文编辑区、原生输入和 UEditor 的绑定节点。 */
-export function answerInputs(el: Element): HTMLElement[] {
-  return [
-    ...el.querySelectorAll<HTMLElement>(
-      '[id^="answerEditor"], [id^="textarea"], script[id^="answer"][type="text/plain"], textarea, input[type="text"], input:not([type]), [contenteditable="true"], [contenteditable="plaintext-only"], [contenteditable=""]',
-    ),
-  ].filter(
-    (node) =>
-      (!!node.id || node.hasAttribute('contenteditable')) &&
-      !node.closest('.edui-editor, .edui-editor-toolbarbox, .mark_name, .Zy_TItle') &&
-      !node.id.startsWith('edui') &&
-      !node.parentElement?.closest('[id^="answerEditor"], [id^="textarea"]'),
-  );
-}
-
 /** A single unnamed editor can be re-resolved by its question-local role. */
 export function answerInputId(node: HTMLElement, entries: HTMLElement[]): string {
   if (node.id) return node.id;
@@ -122,52 +93,23 @@ export function answerInputId(node: HTMLElement, entries: HTMLElement[]): string
 }
 
 /** Verify the real editor/input target before relying on it for a write. */
-export function answerInputWritable(node: HTMLElement, rich = isRichTextEditor(node)): boolean {
-  if (rich) return true;
+export function answerInputWritable(node: HTMLElement, rich = false): boolean {
+  if (rich) return /^(?:answerEditor|textarea|answer)\d+$/.test(node.id);
   if (node.closest('[hidden], [inert]') || node.style.display === 'none') return false;
   return node.hasAttribute('contenteditable') ||
     (node.matches('textarea, input') && !node.matches(':disabled, [readonly]'));
 }
 
-/** 识别 UEditor 的真实绑定节点，包括新版页面隐藏的 answer… 同步字段。 */
-function isRichTextEditor(node: HTMLElement): boolean {
-  if (node.tagName === 'INPUT') return false;
-  if (
-    node.tagName === 'SCRIPT' ||
-    node.id.startsWith('answerEditor') ||
-    (node.tagName === 'DIV' && node.id.startsWith('textarea'))
-  ) return true;
-  if (node.tagName !== 'TEXTAREA' || !/^(?:answer|textarea)\d+$/.test(node.id))
-    return false;
-  // 只读取页面的初始化声明，绝不执行脚本；服务端草稿尚无 iframe 也能识别。
-  const question = node.closest('.questionLi,.TiMu');
-  const declaration = new RegExp(
-    `\\bUE\\s*\\.\\s*getEditor\\s*\\(\\s*(["'])${node.id}\\1`,
-  );
-  if ([...(question?.querySelectorAll('script') ?? [])].some(
-    (script) => declaration.test(script.textContent ?? ''),
-  ))
-    return true;
-  // 初始化后 UEditor 将 textarea 隐藏，并在同一局部容器插入可见编辑器。
-  return (
-    (node.hidden || node.style.display === 'none') &&
-    node.parentElement?.querySelectorAll('.edui-editor').length === 1
-  );
-}
-
 /** 优先读取平台题型，再按可唯一绑定的选项或文本控件推断。 */
-function questionType(el: Element): QuestionType {
+function questionType(root: QuestionRoot, choices: HTMLElement[], inputCount: number, code?: string): QuestionType {
   const type =
-    el.getAttribute('typename') ??
-    textOf(el.querySelector('.newZy_TItle, .colorShallow'));
+    root.element.getAttribute('typename') ??
+    textOf(questionNodes(root, '.newZy_TItle, .colorShallow')[0]);
   if (/多选/.test(type)) return 'multiple';
   if (/单选/.test(type)) return 'single';
   if (/判断/.test(type)) return 'boolean';
   if (/填空/.test(type)) return 'blank';
   if (/简答|计算|论述|问答|解答/.test(type)) return 'text';
-  const code =
-    el.querySelector('[qtype]')?.getAttribute('qtype') ??
-    (el.classList.contains('TiMu') ? el.getAttribute('data') : undefined);
   const known = (
     { '0': 'single', '1': 'multiple', '2': 'blank', '3': 'boolean' } as const
   )[code ?? ''];
@@ -178,23 +120,17 @@ function questionType(el: Element): QuestionType {
     !/^[【(（]?其[他它](?:题型|题)?[】)）]?$/.test(type.trim())
   )
     return 'unsupported';
-  const choices = editableChoiceElements(el);
   if (choices.length >= 2) {
     if (choices.every((choice) => choice.matches('input[type="checkbox"], [role="checkbox"], [onclick*="addMultipleChoice"]')))
       return 'multiple';
     if (choices.every((choice) => choice.matches('input[type="radio"], [role="radio"], [onclick*="addChoice"]')))
       return 'single';
   }
-  if (choices.length || el.querySelector('[type="file"]')) return 'unsupported';
-  const inputs = answerInputs(el);
-  if (inputs.length === 1) return 'text';
-  const stem = textOf(el.querySelector('.mark_name, .Zy_TItle'));
-  return inputs.length > 1 && blankMarkers(stem).length === inputs.length
+  if (choices.length || questionNodes(root, '[type="file"]').length) return 'unsupported';
+  if (inputCount === 1) return 'text';
+  return inputCount > 1 && blankMarkers(textOf(root.stem)).length === inputCount
     ? 'blank'
     : 'unsupported';
-}
-function inputValue(doc: Document, id: string): string {
-  return (doc.getElementById(id) as HTMLInputElement | null)?.value ?? '';
 }
 function isLocalQuoteFallback(
   marked: Element[],
@@ -344,22 +280,27 @@ function serverEditorText(node: HTMLElement, multiline = false): string {
 
 /** Extract a question, including initialized and server-rendered editor values. */
 export function readQuestion(
-  el: Element,
+  root: QuestionRoot,
   index: number,
-  doc: Document,
-  url = doc.URL,
+  layout: QuestionLayout,
+  radios: ReturnType<typeof radioGroups>,
+  url: string,
 ): QuestionRecord {
-  const id = questionId(el);
-  const type = questionType(el);
+  const { element: el, id, owns } = root;
+  const choices = editableChoiceElements(el, owns, radios);
+  const entries = root.answers();
+  const typeCodes = new Set([
+    ...choices.map((choice) => choice.getAttribute('qtype')),
+    ...questionNodes<HTMLInputElement>(root, 'input[name^="answertype"], input[id^="answertype"]').map((input) => input.value),
+    el.matches('.TiMu') ? el.getAttribute('data') : '',
+  ].filter((value): value is string => Boolean(value && /^[0-3]$/.test(value))));
+  const type = questionType(root, choices, entries.length, [...typeCodes][0]);
   const readonly =
     /\/work\/(?:preview|view|review)$/.test(new URL(url).pathname) ||
-    (!!el.querySelector('.newAnswerBx,.myAnswerBx,.correctAnswerBx') &&
-      !editableChoiceElements(el).some((node) => choiceKey(node)) && !el.querySelector(
-        `[onclick*="addChoice"],[onclick*="addMultipleChoice"],${CHOICE_KEY_SELECTOR},textarea,input[type="text"],[id^="answerEditor"],[contenteditable="true"],[contenteditable="plaintext-only"],[contenteditable=""]`,
-      ));
-  const stemNode =
-    el.querySelector('.Zy_TItle .fontLabel') ??
-    el.querySelector('.mark_name, .Zy_TItle');
+    (questionNodes(root, '.newAnswerBx,.myAnswerBx,.correctAnswerBx').length > 0 &&
+      !choices.some((node) => choiceKey(node)) && !entries.length &&
+      !questionNodes(root, `[onclick*="addChoice"],[onclick*="addMultipleChoice"],${CHOICE_KEY_SELECTOR}`).length);
+  const stemNode = root.stem;
   const copy = stemNode?.cloneNode(true) as Element | undefined;
   copy
     ?.querySelectorAll('.newZy_TItle, .colorShallow')
@@ -370,13 +311,9 @@ export function readQuestion(
     .replace(/^\s*\d+\s*[.、．]\s*/, '')
     .replace(/^【[^】]+】/, '')
     .trim();
-  let optionEls = editableChoiceElements(el);
+  let optionEls = choices;
   if (readonly && !optionEls.length)
-    optionEls = [
-      ...el.querySelectorAll<HTMLElement>(
-        '.Zy_ulTop li,.Zy_ulBottom li,.answerBg li,.mark_letter > li',
-      ),
-    ].filter(
+    optionEls = questionNodes<HTMLElement>(root, '.Zy_ulTop li,.Zy_ulBottom li,.answerBg li,.mark_letter > li').filter(
       (n) =>
         n.querySelector(`${CHOICE_LABEL_SELECTOR},.answer_p,i,a`) ||
         (n.parentElement?.matches('.mark_letter') &&
@@ -384,7 +321,7 @@ export function readQuestion(
     );
   const options = optionEls.map<OptionRecord>((option, i) => {
     const label = option.querySelector(`${CHOICE_LABEL_SELECTOR},i`) ?? option;
-    const content = choiceText(option, el);
+    const content = choiceText(option, el, owns);
     const contentCopy = content.cloneNode(true) as Element;
     const optionId = `q${id}:o${i + 1}`;
     extractImageContent(contentCopy, images, id, url, 'option', optionId);
@@ -421,7 +358,10 @@ export function readQuestion(
         obfuscated: false,
       },
     );
-  const raw = inputValue(doc, `answer${id}`);
+  const rawFields = layout.elementsById.get(`answer${id}`) ?? [];
+  const rawNode = rawFields.length === 1 && owns(rawFields[0]!) && rawFields[0]!.matches('input[type="hidden"]')
+    ? rawFields[0] as HTMLInputElement : undefined;
+  const raw = rawNode?.value ?? '';
   let existing = options
     .filter((o) => {
       if (!o.key) return false;
@@ -438,17 +378,17 @@ export function readQuestion(
     })
     .map((o) => o.id);
   const blanks: BlankRecord[] = [];
-  let blockedBinding = readonly;
+  let blockedBinding = readonly || !id || layout.byId.get(id) !== root || typeCodes.size > 1;
   if (isTextEntryType(type)) {
-    const editors = answerInputs(el);
-    for (const node of editors) {
-      const editor = isRichTextEditor(node);
+    const editors = entries.map(({node}) => node);
+    for (const { node, rich: editor } of entries) {
       const inputId = answerInputId(node, editors);
       if (!inputId || blanks.some((b) => b.id === inputId)) {
         blockedBinding = true;
         continue;
       }
-      if (!answerInputWritable(node, editor)) blockedBinding = true;
+      if (!answerInputWritable(node, editor) || node.id && layout.elementsById.get(node.id)?.length !== 1)
+        blockedBinding = true;
       const contenteditable = !editor && node.hasAttribute('contenteditable');
       const value = editor
         ? serverEditorText(node, type === 'text')
@@ -466,7 +406,7 @@ export function readQuestion(
     existing = blanks.map((b) => b.value);
     if (readonly && !blanks.length) {
       const displayed =
-        displayedBlanks(el, 'own') ?? displayedBlanks(el, 'platform');
+        displayedBlanks(el, 'own', owns) ?? displayedBlanks(el, 'platform', owns);
       const count =
         type === 'text'
           ? (displayed?.length ?? 1)
@@ -482,7 +422,7 @@ export function readQuestion(
     }
   }
   if (readonly) {
-    const own = readOwnAnswer(el, { id, type, options, blanks });
+    const own = readOwnAnswer(el, { id, type, options, blanks }, owns);
     if (isTextEntryType(type) && own?.blanks) {
       blanks.forEach((blank, i) => {
         blank.value = own.blanks![i] ?? '';
@@ -491,22 +431,20 @@ export function readQuestion(
     } else if (own?.optionIds) existing = own.optionIds;
   }
   const issues: string[] = [];
-  if (!id || !/^\d+$/.test(id)) issues.push('题目 ID 无法确认');
+  if (!id || layout.byId.get(id) !== root) issues.push('题目 ID 无法确认');
   if (!stem) issues.push('题干缺失');
   if (type === 'unsupported') issues.push('不支持的题型，需人工处理');
   if (
-    el.querySelector('audio, video, [type="file"]') ||
+    questionNodes(root, 'audio, video, [type="file"]').length ||
     /附件题/.test(el.getAttribute('typename') ?? '')
   )
     issues.push('含图片、媒体或附件，需人工处理');
   if (images.length) issues.push('题目文字识别需检查（图片待识别）');
-  if (
-    ['single', 'multiple', 'boolean'].includes(type) &&
-    (options.length < 2 ||
-      new Set(options.map((o) => o.key)).size !== options.length ||
-      options.some((o) => !o.text || !o.key))
-  )
-    issues.push('选项内容或答案键不完整');
+  if (['single', 'multiple', 'boolean'].includes(type)) {
+    const invalidKeys = options.length < 2 || new Set(options.map((o) => o.key)).size !== options.length || options.some((o) => !o.key);
+    if (invalidKeys || options.some((o) => !o.text)) issues.push('选项内容或答案键不完整');
+    blockedBinding ||= invalidKeys || choices.some((option) => choiceChecked(option) === undefined && !rawNode);
+  }
   if (type === 'blank' && blanks.length === 0)
     issues.push('未识别到填空输入位置');
   if (type === 'text' && blanks.length === 0)
@@ -516,25 +454,26 @@ export function readQuestion(
     number: index + 1,
     type,
     stem,
-    obfuscated: isEncoded(stemNode, url),
+    obfuscated: isEncoded(stemNode ?? null, url),
     options,
     blanks,
     existing,
     required: true,
     issues,
     blockers: {
-      binding: blockedBinding || optionEls.some((option) => !choiceWritable(option)),
-      material: Boolean(el.querySelector('[type="file"]')) ||
+      binding: blockedBinding || !stemNode || optionEls.some((option) => !choiceWritable(option)),
+      material: Boolean(questionNodes(root, '[type="file"]').length) ||
         /附件题/.test(el.getAttribute('typename') ?? '') ||
-        (Boolean(el.querySelector('audio,video')) && /请听|听力|根据.{0,10}(音频|视频|录音)|观看.{0,10}视频/.test(stem)),
+        (Boolean(questionNodes(root, 'audio,video').length) && /请听|听力|根据.{0,10}(音频|视频|录音)|观看.{0,10}视频/.test(stem)),
     },
     ...(images.length ? { images } : {}),
-    publishedAnswer: readPublishedAnswer(el, { id, type, options, blanks }),
+    publishedAnswer: readPublishedAnswer(el, { id, type, options, blanks }, owns),
   };
 }
 export function readPageStatus(
   doc: Document,
   url: string,
+  roots = questionLayout(doc).roots,
 ): { status: TaskStatus; grade?: string; deadline?: number } {
   assertPlatformPage(url, doc);
   const address = new URL(url);
@@ -543,7 +482,7 @@ export function readPageStatus(
     doc.querySelector(
       '.workTitle, .work-title, .workHead, .workHeader, .mark_title, .ZyTop, .workTit',
     ) ?? doc.body;
-  const head = summaryText(region);
+  const head = summaryText(region, 3500, new Set(roots.map((root) => root.element)));
   const grade =
     head.match(/(?:成绩|得分)\s*[:：]?\s*(\d+(?:\.\d+)?)(?:分)?/)?.[1] ??
     (/\/work\/(?:view|review)$/.test(address.pathname)
@@ -615,6 +554,7 @@ export function pageFingerprint(
         stem: q.stem,
         options: q.options.map((o) => [o.id, o.key, o.text, o.binding]),
         blanks: q.blanks.map((b) => [b.id, b.kind]),
+        bindingBlocked: q.blockers?.binding,
         ...(q.images?.length
           ? {
               images: q.images.map((image) => [
@@ -636,26 +576,20 @@ export function extractPage(
   doc: Document,
   url: string,
   cookie = '',
+  layout = questionLayout(doc),
 ): PageSnapshot | undefined {
-  const els = questionRoots(doc);
-  if (!els.length) return undefined;
-  const questions = els.map((el, index) => readQuestion(el, index, doc, url));
+  if (!layout.roots.length) return undefined;
+  const radios = radioGroups(doc);
+  const questions = layout.roots.map((root, index) => readQuestion(root, index, layout, radios, url));
   const summary = textOf(doc.querySelector('.workTitle,.workHead,.workHeader,.workTit,.ceyan_name,.mark_title'));
   const declared = summary.match(/(?:共\s*(\d+)\s*(?:道)?题|题量\s*[:：]\s*(\d+))/);
   const expectedQuestionCount = Number(declared?.[1] ?? declared?.[2]);
-  const ids = new Set<string>();
-  const duplicateIds = new Set<string>();
   for (const question of questions) {
-    if (ids.has(question.id)) duplicateIds.add(question.id);
-    ids.add(question.id);
-  }
-  for (const question of questions) {
-    if (!duplicateIds.has(question.id)) continue;
-    question.issues.push('题目 ID 无法确认');
+    if (question.id && layout.byId.has(question.id)) continue;
     question.blockers = { material: true, binding: true };
   }
   const snapshot: PageSnapshot = {
-    adapter: els.some((root) => root.matches('.questionLi')) ? 'modern' : 'legacy',
+    adapter: questionAdapter(doc, layout.roots, url),
     taskKey: taskKeyFromUrl(url, doc),
     fingerprint: '',
     url,
@@ -663,7 +597,7 @@ export function extractPage(
       textOf(doc.querySelector('.ceyan_name h3')) ||
       textOf(doc.querySelector('.workTitle, .work_name, .mark_title')) ||
       doc.title,
-    ...readPageStatus(doc, url),
+    ...readPageStatus(doc, url, layout.roots),
     questions,
     ...(expectedQuestionCount > 0 ? { expectedQuestionCount } : {}),
     accountId: extractAccount(doc, cookie),

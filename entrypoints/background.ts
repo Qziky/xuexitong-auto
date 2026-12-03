@@ -623,9 +623,7 @@ export default defineBackground(() => {
             frameId,
             message.binding,
             message.action,
-            message.action === 'read'
-              ? (message.ids ?? []).map((id: string) => ({ id }))
-              : (message.values ?? []),
+            message.values ?? [],
           );
         }
         throw new Error('页面无权访问扩展配置或执行队列');

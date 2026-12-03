@@ -171,7 +171,7 @@ describe('文本作答与多空计算题', () => {
     const sendMessage = vi.fn(async (message: any) => {
       if (message.action === 'write') {
         expect(message.values).toEqual([
-          { id: 'answerEditor101', value: solution },
+          { id: 'answerEditor101', questionId: '101', value: solution },
         ]);
         saved = message.values[0].value;
       }

@@ -18,10 +18,32 @@ const URL_OLD =
 const URL_NEW =
   'https://mooc1.chaoxing.com/mooc-ans/mooc2/work/dowork?courseId=100&classId=200&workId=901';
 
+it('旧样式的整页容器不能吞掉内部新版图片选择题', () => {
+  const doc = inertDocument(`<div class="workTitle">未交 · 共 2 道题</div>
+    <div id="fanyaMarking" class="fanyaMarking TiMu">${['101', '102'].map((id) => `
+      <div class="questionLi" id="question${id}" typename="单选题">
+        <h3 class="mark_name"><span class="colorShallow">单选题</span><img src="https://p.ananas.chaoxing.com/synthetic-stem-${id}.png"></h3>
+        <input type="hidden" id="answer${id}">
+        ${['A','B','C','D'].map((key) => `<div onclick="addChoice(this)" role="radio" qid="${id}" qtype="0"><span class="num_option" data="${key}">${key}</span><div class="answer_p"><img src="https://p.ananas.chaoxing.com/synthetic-${id}-${key}.png"></div></div>`).join('')}
+      </div>`).join('')}</div>`);
+  const page = extractPage(doc, URL_NEW)!;
+  expect(page.adapter).toBe('modern');
+  expect(page.questions.map((q) => q.id)).toEqual(['101', '102']);
+  expect(page.questions.map((q) => q.number)).toEqual([1, 2]);
+  expect(describeFrame(doc, URL_NEW, true).taskSummary?.questionCount).toBe(2);
+  for (const question of page.questions) {
+    expect(question.options.map((option) => option.key)).toEqual(['A', 'B', 'C', 'D']);
+    expect(question.images).toHaveLength(5);
+    expect(question.images?.filter((image) => image.part === 'option').map((image) => image.optionId)).toEqual(question.options.map((option) => option.id));
+    expect(question.blockers?.binding).toBe(false);
+    expect(canWriteQuestion(question, true)).toBe(true);
+  }
+});
+
 it('混合题根只计一次嵌套副本，无法唯一绑定的选择组不能写入', () => {
   const doc = inertDocument(`
     <div class="workTitle">未交 · 共 3 道题</div>
-    <div class="questionLi" id="question101"><div class="TiMu">
+    <div class="TiMu" id="fanyaMarking"><div class="questionLi" id="question101"><div class="TiMu">
       <div class="mark_name">第一题</div><textarea id="answer101"></textarea>
     </div></div>
     <div class="TiMu" data="102"><div class="Zy_TItle">第二题</div>
@@ -32,7 +54,7 @@ it('混合题根只计一次嵌套副本，无法唯一绑定的选择组不能�
       <div class="mark_name">第三题</div>
       <div role="radiogroup"><button role="radio" aria-checked="false" data-value="a">甲</button></div>
       <div role="radiogroup"><button role="radio" aria-checked="true" data-value="b">乙</button></div>
-    </div>`);
+    </div></div>`);
   const page = extractPage(doc, URL_NEW)!;
   expect(page.questions.map((q) => q.id)).toEqual(['101', '102', '103']);
   expect(page.expectedQuestionCount).toBe(3);

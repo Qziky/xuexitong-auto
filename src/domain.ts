@@ -1,5 +1,5 @@
-export const TEXT_PROCESSING_VERSION = 15;
-export const PAGE_TEXT_PROCESSING_VERSION = 20;
+export const TEXT_PROCESSING_VERSION = 17;
+export const PAGE_TEXT_PROCESSING_VERSION = 22;
 export type TaskType = 'video' | 'quiz' | 'homework';
 export type TaskStatus =
   'pending' | 'submitted' | 'complete' | 'unknown' | 'review' | 'expired';
